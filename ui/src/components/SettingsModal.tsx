@@ -1,0 +1,368 @@
+import { useEffect, useMemo, useState } from 'preact/hooks';
+import type { CleanupPayload, DoctorReport, ReviewSettings } from '../types';
+import { t, type Locale } from '../i18n';
+import { ConfirmModal } from './ConfirmModal';
+import { IconClose, IconRefresh, IconTrash } from './Icons';
+
+interface SettingsModalProps {
+  locale: Locale;
+  settings: ReviewSettings;
+  onSave: (patch: Partial<ReviewSettings>) => Promise<void>;
+  onPruneWorktrees: () => Promise<void>;
+  onClose: () => void;
+}
+
+export function SettingsModal({ locale, settings, onSave, onPruneWorktrees, onClose }: SettingsModalProps) {
+  const [routingMode, setRoutingMode] = useState(settings.routing_mode);
+  const [uiLocale, setUiLocale] = useState(settings.ui_locale);
+  const [defaultModel, setDefaultModel] = useState(settings.default_model);
+  const [escalationModel, setEscalationModel] = useState(settings.escalation_model);
+  const [effort, setEffort] = useState(settings.reasoning_effort);
+  const [guardEnabled, setGuardEnabled] = useState(settings.quota_guardrail_enabled);
+  const [guardPct, setGuardPct] = useState(settings.quota_guardrail_threshold_pct);
+  const [syncSqlite, setSyncSqlite] = useState(settings.sync_codex_desktop_sqlite);
+  const [saving, setSaving] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [confirmPrune, setConfirmPrune] = useState(false);
+  const [pruning, setPruning] = useState(false);
+
+  const models = settings.available_models ?? [];
+
+  const effortOptions = useMemo(() => {
+    const set = new Set<string>(['auto', 'low', 'medium', 'high', 'xhigh']);
+    for (const m of models) {
+      for (const e of m.efforts ?? []) {
+        if (e) set.add(e);
+      }
+    }
+    return Array.from(set);
+  }, [models]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !confirmPrune && !saving) onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [confirmPrune, saving, onClose]);
+
+  const handleSave = async () => {
+    setSaving(true);
+    setErrorMsg(null);
+    try {
+      await onSave({
+        routing_mode: routingMode,
+        ui_locale: uiLocale,
+        default_model: defaultModel,
+        escalation_model: escalationModel,
+        reasoning_effort: effort,
+        quota_guardrail_enabled: guardEnabled,
+        quota_guardrail_threshold_pct: Number(guardPct) || 15,
+        sync_codex_desktop_sqlite: syncSqlite,
+      });
+      onClose();
+    } catch (err) {
+      setErrorMsg(String(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div class="modal-backdrop" onClick={() => !saving && onClose()}>
+      <div
+        class="modal-panel"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="settings-modal-title"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div class="modal-head">
+          <h3 id="settings-modal-title">{t(locale, 'settingsTitle')}</h3>
+          <button type="button" class="btn-icon" aria-label={t(locale, 'close')} onClick={onClose}>
+            <IconClose />
+          </button>
+        </div>
+        <div class="modal-body form-grid">
+          {errorMsg && <div class="error-banner">{errorMsg}</div>}
+
+          <label class="field">
+            <span>{t(locale, 'uiLocale')}</span>
+            <select value={uiLocale} onChange={(e) => setUiLocale((e.target as HTMLSelectElement).value)}>
+              <option value="auto">Auto</option>
+              <option value="zh-CN">简体中文</option>
+              <option value="zh-TW">繁體中文</option>
+              <option value="en">English</option>
+              <option value="ja">日本語</option>
+            </select>
+          </label>
+
+          <label class="field">
+            <span>{t(locale, 'routingMode')}</span>
+            <select value={routingMode} onChange={(e) => setRoutingMode((e.target as HTMLSelectElement).value)}>
+              <option value="silent_low_cost">Silent Low-Cost</option>
+              <option value="ask">Ask Before Escalating</option>
+              <option value="silent_best">Silent Best Quality</option>
+            </select>
+          </label>
+
+          <label class="field">
+            <span>{t(locale, 'defaultModel')}</span>
+            <input
+              list="codex-models"
+              value={defaultModel}
+              onInput={(e) => setDefaultModel((e.target as HTMLInputElement).value)}
+            />
+          </label>
+
+          <label class="field">
+            <span>{t(locale, 'escalationModel')}</span>
+            <input
+              list="codex-models"
+              value={escalationModel}
+              onInput={(e) => setEscalationModel((e.target as HTMLInputElement).value)}
+            />
+          </label>
+
+          <datalist id="codex-models">
+            {models.map((m) => (
+              <option key={m.slug} value={m.slug}>{m.display_name || m.slug}</option>
+            ))}
+          </datalist>
+
+          <label class="field">
+            <span>{t(locale, 'defaultEffort')}</span>
+            <select value={effort} onChange={(e) => setEffort((e.target as HTMLSelectElement).value)}>
+              {effortOptions.map((opt) => (
+                <option key={opt} value={opt}>{opt}</option>
+              ))}
+            </select>
+          </label>
+
+          <label class="field-row">
+            <input
+              type="checkbox"
+              checked={guardEnabled}
+              onChange={(e) => setGuardEnabled((e.target as HTMLInputElement).checked)}
+            />
+            <span>{t(locale, 'quotaGuardrail')}</span>
+          </label>
+
+          {guardEnabled && (
+            <label class="field">
+              <span>{t(locale, 'quotaThreshold')}</span>
+              <input
+                type="number"
+                min={5}
+                max={90}
+                value={guardPct}
+                onInput={(e) => setGuardPct(Number((e.target as HTMLInputElement).value))}
+              />
+            </label>
+          )}
+
+          <label class="field-row">
+            <input
+              type="checkbox"
+              checked={syncSqlite}
+              onChange={(e) => setSyncSqlite((e.target as HTMLInputElement).checked)}
+            />
+            <span>{t(locale, 'syncSqlite')}</span>
+          </label>
+
+          <div class="settings-divider" />
+          <div class="field-row-between">
+            <button type="button" class="btn-danger-ghost btn-xs" onClick={() => setConfirmPrune(true)}>
+              <IconTrash /> {t(locale, 'pruneWorktrees')}
+            </button>
+          </div>
+        </div>
+        <div class="modal-foot">
+          <button type="button" class="btn-ghost" onClick={onClose}>{t(locale, 'cancel')}</button>
+          <button type="button" class="btn-primary" disabled={saving} onClick={handleSave}>
+            {t(locale, 'save')}
+          </button>
+        </div>
+      </div>
+
+      {confirmPrune && (
+        <ConfirmModal
+          locale={locale}
+          title={t(locale, 'pruneWorktrees')}
+          message={t(locale, 'confirmPruneWorktrees')}
+          busy={pruning}
+          onCancel={() => setConfirmPrune(false)}
+          onConfirm={async () => {
+            setPruning(true);
+            try {
+              await onPruneWorktrees();
+              setConfirmPrune(false);
+            } finally {
+              setPruning(false);
+            }
+          }}
+        />
+      )}
+    </div>
+  );
+}
+
+interface DoctorModalProps {
+  locale: Locale;
+  report: DoctorReport | null;
+  loading: boolean;
+  onRefresh: () => void;
+  onClose: () => void;
+}
+
+export function DoctorModal({ locale, report, loading, onRefresh, onClose }: DoctorModalProps) {
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onClose]);
+
+  return (
+    <div class="modal-backdrop" onClick={onClose}>
+      <div
+        class="modal-panel"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="doctor-modal-title"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div class="modal-head">
+          <h3 id="doctor-modal-title">{t(locale, 'doctorTitle')}</h3>
+          <div class="modal-head-actions">
+            <button
+              type="button"
+              class="btn-icon"
+              aria-label={t(locale, 'refresh')}
+              onClick={onRefresh}
+              disabled={loading}
+            >
+              <IconRefresh class={loading ? 'spin' : ''} />
+            </button>
+            <button type="button" class="btn-icon" aria-label={t(locale, 'close')} onClick={onClose}>
+              <IconClose />
+            </button>
+          </div>
+        </div>
+        <div class="modal-body">
+          {loading && !report ? (
+            <div class="ov-empty"><div class="spinner" /></div>
+          ) : (
+            <div class="doctor-list">
+              {(report?.checks ?? []).map((c) => (
+                <div key={c.id} class={`doctor-item doctor-${c.status}`}>
+                  <div class="doctor-top">
+                    <span class={`badge badge-${c.status}`}>{c.status.toUpperCase()}</span>
+                    <strong>{c.id}</strong>
+                    <span class="muted">{c.summary}</span>
+                  </div>
+                  <div class="doctor-detail mono">{c.detail}</div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+interface CleanupModalProps {
+  locale: Locale;
+  data: CleanupPayload | null;
+  loading: boolean;
+  onAction: (action: 'archive' | 'delete', sessionIds: string[]) => Promise<void>;
+  onClose: () => void;
+}
+
+export function CleanupModal({ locale, data, loading, onAction, onClose }: CleanupModalProps) {
+  const [confirmDelete, setConfirmDelete] = useState(false);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !confirmDelete && !loading) onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [confirmDelete, loading, onClose]);
+
+  const previewIds = (data?.sessions ?? []).map((s) => s.session_id);
+
+  return (
+    <div class="modal-backdrop" onClick={() => !loading && onClose()}>
+      <div
+        class="modal-panel"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="cleanup-modal-title"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div class="modal-head">
+          <h3 id="cleanup-modal-title">{t(locale, 'cleanupTitle')} ({data?.count ?? 0})</h3>
+          <button type="button" class="btn-icon" aria-label={t(locale, 'close')} onClick={onClose}>
+            <IconClose />
+          </button>
+        </div>
+        <div class="modal-body">
+          {data?.errors && data.errors.length > 0 && (
+            <div class="error-banner">{data.errors.join('\n')}</div>
+          )}
+          {loading && !data ? (
+            <div class="ov-empty"><div class="spinner" /></div>
+          ) : !data || data.sessions.length === 0 ? (
+            <div class="ov-empty muted">{t(locale, 'cleanupEmpty')}</div>
+          ) : (
+            <div class="cleanup-list">
+              {data.sessions.map((s) => (
+                <div key={s.session_id} class="cleanup-item">
+                  <div class="truncate">{s.title || s.session_id}</div>
+                  <div class="muted small">{s.project_name || ''} · {s.reason || ''}</div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+        {data && data.sessions.length > 0 && (
+          <div class="modal-foot">
+            <button
+              type="button"
+              class="btn-ghost"
+              disabled={loading}
+              onClick={() => void onAction('archive', previewIds)}
+            >
+              {t(locale, 'cleanupArchiveAll')}
+            </button>
+            <button
+              type="button"
+              class="btn-danger"
+              disabled={loading}
+              onClick={() => setConfirmDelete(true)}
+            >
+              {t(locale, 'cleanupDeleteAll')}
+            </button>
+          </div>
+        )}
+      </div>
+
+      {confirmDelete && (
+        <ConfirmModal
+          locale={locale}
+          title={t(locale, 'cleanupDeleteAll')}
+          message={t(locale, 'confirmCleanupDelete', { n: previewIds.length })}
+          busy={loading}
+          onCancel={() => setConfirmDelete(false)}
+          onConfirm={async () => {
+            await onAction('delete', previewIds);
+            setConfirmDelete(false);
+          }}
+        />
+      )}
+    </div>
+  );
+}

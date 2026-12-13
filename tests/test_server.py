@@ -1,0 +1,165 @@
+"""Comprehensive regression tests for antigravity-codex-review MCP App server."""
+
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+
+from server.delegation_store import DelegationStore, runtime_pointer_path
+from server.main import APP_URI, create_server
+
+
+def test_server_tools_and_0rtt_open(tmp_path: Path) -> None:
+    html_file = tmp_path / "index.html"
+    html_file.write_text("<!doctype html><html><body>v1</body></html>", encoding="utf-8")
+
+    srv = create_server(
+        sessions_dir=tmp_path / "sessions",
+        html_path=html_file,
+        data_dir=tmp_path / "data",
+        warmup=False,
+    )
+
+    tools = {t.name: t for t in srv._tool_manager.list_tools()}
+    expected = {
+        "open_codex_review",
+        "review_bootstrap",
+        "review_list_sessions",
+        "review_create_project",
+        "review_get_session_detail",
+        "review_poll_session_delta",
+        "review_create_session",
+        "review_send_followup",
+        "review_cancel_delegation",
+        "review_get_quota",
+        "review_set_routing_mode",
+        "review_set_ui_locale",
+        "review_get_settings",
+        "review_update_settings",
+        "review_run_doctor",
+        "review_prune_worktrees",
+        "review_get_worktree_diff",
+        "review_remove_worktree",
+        "review_archive_session",
+        "review_delete_session",
+        "review_cleanup_invalid_sessions",
+        "review_get_overview",
+    }
+    assert expected.issubset(set(tools.keys()))
+
+    res = tools["open_codex_review"].fn()
+    sc = res.structured_content
+    assert isinstance(sc, dict)
+    assert "initial_payload" in sc
+    assert sc["initial_payload"]["sessions"] == []
+    assert sc["initial_payload"]["has_more"] is False
+
+
+def test_html_cache_hit_invalidation_and_escape(tmp_path: Path) -> None:
+    html_file = tmp_path / "index.html"
+    html_file.write_text("<html>v1</html>", encoding="utf-8")
+
+    srv = create_server(
+        sessions_dir=tmp_path / "sessions",
+        html_path=html_file,
+        data_dir=tmp_path / "data",
+        warmup=False,
+    )
+    res_obj = srv._resource_manager._resources[APP_URI]
+    first = res_obj.fn()
+    assert first == "<html>v1</html>"
+
+    # Update file (different size/mtime) -> cache must invalidate immediately
+    html_file.write_text("<html>version-2-updated</html>", encoding="utf-8")
+    second = res_obj.fn()
+    assert second == "<html>version-2-updated</html>"
+
+    # Missing file with HTML special chars in path must be escaped
+    bad_path = tmp_path / "<script>alert(1)</script>.html"
+    srv2 = create_server(
+        sessions_dir=tmp_path / "sessions",
+        html_path=bad_path,
+        data_dir=tmp_path / "data2",
+        warmup=False,
+    )
+    fallback = srv2._resource_manager._resources[APP_URI].fn()
+    assert "<script>" not in fallback
+    assert "&lt;script&gt;" in fallback
+
+
+def test_c1_startup_grace_period_preserves_reserved_round(tmp_path: Path) -> None:
+    """Reserved round with source_model='Codex Review' and pid=None must stay running during grace window."""
+    store = DelegationStore(data_dir=tmp_path / "data")
+    store.start_round(
+        run_id="run-grace001",
+        session_id=None,
+        workspace_dir=str(tmp_path),
+        prompt="请审核数学推导",
+        isolation_mode="read-only",
+        source_model="Codex Review",
+        title="数学复核",
+    )
+    records = store.load_all(verify_liveness=True)
+    assert len(records) == 1
+    assert records[0].rounds[0].status == "running"
+
+
+def test_m6_bootstrap_does_not_pollute_list_cache(tmp_path: Path) -> None:
+    """Calling review_bootstrap(include_overview=True) must never mutate cached _session_list_payload."""
+    srv = create_server(
+        sessions_dir=tmp_path / "sessions",
+        html_path=tmp_path / "index.html",
+        data_dir=tmp_path / "data",
+        warmup=False,
+    )
+    tools = {t.name: t for t in srv._tool_manager.list_tools()}
+
+    boot = tools["review_bootstrap"].fn(limit=25, include_overview=True).structured_content
+    assert boot["overview"] is not None
+
+    listed = tools["review_list_sessions"].fn(limit=25, offset=0).structured_content
+    assert "overview" not in listed
+    assert "quota" not in listed
+
+
+def test_c4_cleanup_respects_explicit_session_ids(tmp_path: Path) -> None:
+    """Batch cleanup with explicit session_ids must only process approved IDs."""
+    store = DelegationStore(data_dir=tmp_path / "data")
+    for rid in ("run-bad1", "run-bad2"):
+        store.start_round(
+            run_id=rid,
+            session_id=None,
+            workspace_dir=str(tmp_path),
+            prompt="test",
+            isolation_mode="read-only",
+            source_model="Codex Review",
+            title=rid,
+        )
+        store.update_round(rid, status="failed", error_summary="boom", ended=True)
+
+    srv = create_server(
+        sessions_dir=tmp_path / "sessions",
+        html_path=tmp_path / "index.html",
+        data_dir=tmp_path / "data",
+        warmup=False,
+    )
+    tools = {t.name: t for t in srv._tool_manager.list_tools()}
+    preview = tools["review_cleanup_invalid_sessions"].fn(action="preview").structured_content
+    assert preview["count"] == 2
+
+    res = tools["review_cleanup_invalid_sessions"].fn(
+        action="archive",
+        session_ids=["run-bad1"],
+    ).structured_content
+    assert res["processed"] == ["run-bad1"]
+
+    # run-bad2 must remain unarchived
+    rec2 = store.get_by_run_id("run-bad2", verify_liveness=False)
+    assert rec2 is not None and rec2.archived is False
+
+
+def test_runtime_isolation() -> None:
+    ptr = runtime_pointer_path()
+    assert "antigravity-codex-review" in str(ptr)
+    assert "agy-codex-orbit" not in str(ptr)
+    assert asyncio is not None
