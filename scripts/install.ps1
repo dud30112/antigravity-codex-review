@@ -59,7 +59,7 @@ if ($LASTEXITCODE -ne 0) { throw "pip install failed with exit code $LASTEXITCOD
 $venvPy = ("$TargetDir\.venv\Scripts\python.exe") -replace '\\', '/'
 $mcpConfig = @{
     mcpServers = @{
-        codex_review = @{
+        cr = @{
             command = $venvPy
             args = @("-u", '${PLUGIN_ROOT}/server/main.py', '--data-dir=${PLUGIN_DATA}')
             env = @{
@@ -70,7 +70,7 @@ $mcpConfig = @{
         }
     }
 } | ConvertTo-Json -Depth 5
-Set-Content -Path "$TargetDir\mcp_config.json" -Value $mcpConfig -Encoding UTF8
+[System.IO.File]::WriteAllText("$TargetDir\mcp_config.json", $mcpConfig, [System.Text.UTF8Encoding]::new($false))
 
 # Smoke-check installed server
 & "$TargetDir\.venv\Scripts\python.exe" -c "import sys; sys.path.insert(0, r'$TargetDir'); from server.main import create_server; s = create_server(warmup=False); print('Verified:', s.name)"

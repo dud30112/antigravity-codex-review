@@ -163,3 +163,21 @@ def test_runtime_isolation() -> None:
     assert "antigravity-codex-review" in str(ptr)
     assert "agy-codex-orbit" not in str(ptr)
     assert asyncio is not None
+
+
+def test_all_mcp_tool_names_fit_antigravity_64_char_limit(tmp_path: Path) -> None:
+    import re
+
+    srv = create_server(
+        sessions_dir=tmp_path / "sessions",
+        html_path=tmp_path / "index.html",
+        data_dir=tmp_path / "data",
+        warmup=False,
+    )
+    pattern = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
+    prefix = "mcp_antigravity-codex-review_cr_"
+    tools = asyncio.run(srv.list_tools())
+    assert len(tools) >= 22
+    for tool in tools:
+        full_name = prefix + tool.name
+        assert pattern.match(full_name), f"{full_name} ({len(full_name)} chars) violates Antigravity 64-char limit"

@@ -6,8 +6,7 @@
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "Open Codex Review to monitor local Codex sessions",
-    "Review my recent changes using Codex in read-only mode",
-    "Ask Codex to audit my math derivations and document logic",
+    "Review my recent changes or math derivations with Codex in read-only mode",
     "Delegate a scoped implementation task to Codex in a git worktree"
   ]
 }

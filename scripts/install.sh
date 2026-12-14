@@ -39,7 +39,7 @@ fi
 cat > "$TARGET_DIR/mcp_config.json" <<EOF
 {
   "mcpServers": {
-    "codex_review": {
+    "cr": {
       "command": "$TARGET_DIR/.venv/bin/python",
       "args": ["-u", "\${PLUGIN_ROOT}/server/main.py", "--data-dir=\${PLUGIN_DATA}"],
       "env": {
