@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "antigravity-codex-review"
-version = "0.2.0"
+version = "0.3.0"
 description = "Lightweight Google Antigravity 2.0 native MCP App plugin for OpenAI Codex review, delegation, and zero-token live monitoring"
 readme = "README.md"
 license = { text = "MIT" }

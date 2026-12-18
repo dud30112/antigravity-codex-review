@@ -1,25 +1,18 @@
-# antigravity-codex-review
+# Codex Review 0.3.0
 
-> Native **Google Antigravity 2.0 (`agy`) MCP App** plugin for local **OpenAI Codex** code, math derivation, and technical document review — rebuilt for speed, lightweight frontend delivery, and clean review ergonomics.
+[简体中文使用与维护说明](./README.zh-CN.md)
 
-[中文文档](./README.zh-CN.md)
+Review code, math and documents in Antigravity, delegate implementation tasks and manage local Codex sessions from the same Preact panel.
 
-## Highlights
+## Workflow
 
-- **Built Specifically for Google Antigravity (`aux_pane` + `global`)**:
-  - Click any changed file or Diff header to open it directly in Antigravity via `com.google.antigravity/toggle-aux-pane`.
-  - One-click **Send to Antigravity** (`sendMessage`) and **Attach Context** (`updateModelContext`) on every Codex review response.
-  - Native Antigravity host theme tokens (`--color-background-*`, `--color-text-*`, `--color-border-*`) with seamless light/dark switching.
-- **Fast & Lightweight Architecture**:
-  - **Preact + TypeScript + Vite single-file build** (replaces heavy React + Highlight.js stack).
-  - **0-RTT First Paint**: `open_codex_review` embeds the initial 25 sessions, settings, and cached quota directly in `structuredContent`.
-  - **In-memory `mtime_ns` HTML cache** + short-TTL invalidated session/catalog cache (**~4.9x faster backend first-paint**, **>30x faster repeated HTML resource serving**).
-  - **Lazy-loaded 52-Week Overview Heatmap** tab (computed only on demand).
-- **Code + Math/Research Review Ready**:
-  - Automatic **`P0 / P1 / P2`** review severity badges, collapsible reasoning & command logs, and unified Worktree Diff viewer.
-  - Built-in **KaTeX** inline & display math rendering with optimized core `woff2` fonts (`font-display: swap`) so Codex can audit equations, papers, and derivations alongside code.
-- **Full Feature Parity**:
-  - Session search, status/project filters, pagination, archive/restore, permanent delete, invalid-session cleanup, project management, isolated Git worktree diff & cleanup, live quota tracking, model/effort routing settings, and Doctor diagnostics.
+- Select a project and verify the workspace. Choose read-only review, sequential workspace edits or an isolated Git worktree. Follow up in the same session and inspect progress, command output, changes and results. Shared workspace diffs may include unrelated edits.
+- Pin sessions, fold projects, filter by origin, project or activity, and preview manual assignment fixes. Automatic sync binds desktop projects by path and leaves sidebar sections alone.
+- View KaTeX formulas, P0/P1/P2 findings, collapsible commands and file diffs. Send replies back to Antigravity or attach context.
+- Visible panels refresh quota every 15 seconds during activity and every 60 seconds when idle. Plus and Pro windows follow reported durations. Weekly fallback is opt-in.
+- The first payload embeds up to 25 sessions and settings. The server caches HTML and model metadata. Running lists bypass the short session cache. The overview loads on demand.
+
+Review uses its own plugin data and MCP entrypoint. Both plugins can read local Codex history. Orbit-specific settings and delegation records stay in Orbit. Finish ongoing jobs in their original plugin.
 
 ## Installation
 
@@ -41,14 +34,17 @@ cd antigravity-codex-review
 
 ```bash
 cd ui
-npm install
+npm ci
 npm run typecheck
 npm run build
+cd ..
 ```
 
 Run backend tests & benchmark:
 ```bash
-pytest -q
+python -m pytest -q tests
+node --experimental-strip-types --test ui/quotaPoller.test.mjs ui/sessionView.test.mjs
+node tests/test_markdown.mjs
 python scripts/bench.py
 ```
 

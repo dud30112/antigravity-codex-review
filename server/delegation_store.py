@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
 
+from server.command_output import decode_output
 from server.models import (
     DelegationRoundRecord,
     DelegationSessionRecord,
@@ -58,16 +59,18 @@ def resolve_data_dir(explicit: Path | str | None = None) -> Path:
 
 
 def run_git(cwd: Path, args: list[str], *, timeout: int = 30) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
+    proc = subprocess.run(
         ["git", *args],
         cwd=str(cwd),
         capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
         timeout=timeout,
         check=False,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0,
+    )
+    return subprocess.CompletedProcess(
+        proc.args, proc.returncode,
+        decode_output(proc.stdout).replace("\r\n", "\n"),
+        decode_output(proc.stderr).replace("\r\n", "\n"),
     )
 
 
@@ -213,7 +216,20 @@ def _read_stderr_tail(
             fh.seek(0, os.SEEK_END)
             size = fh.tell()
             fh.seek(max(0, size - max_read_bytes))
-            raw = fh.read().decode("utf-8", errors="replace").strip()
+            data = fh.read()
+            if size > max_read_bytes:
+                # Seeking into a UTF-8 character must not trigger legacy decoding.
+                start = 0
+                while start < min(3, len(data)) and 0x80 <= data[start] <= 0xBF:
+                    start += 1
+                if start:
+                    try:
+                        data[start:].decode("utf-8")
+                    except UnicodeDecodeError:
+                        pass
+                    else:
+                        data = data[start:]
+            raw = decode_output(data).strip()
     except OSError:
         return None
     if not raw:
@@ -265,7 +281,7 @@ class DelegationStore:
         for rnd in record.rounds:
             if rnd.status == "running":
                 if rnd.pid is None and rnd.child_pid is None:
-                    # Reserved app/CLI runs are visible before the wrapper has registered its PID.
+                    # App runs are visible before the wrapper has registered its PID.
                     with suppress(ValueError):
                         started_at = datetime.fromisoformat(rnd.started_at).timestamp()
                         if datetime.now(timezone.utc).timestamp() - started_at < FOLLOWUP_STARTUP_GRACE_SECONDS:
@@ -869,6 +885,26 @@ def _preview_untracked_files(wt_path: Path, untracked_rel_paths: list[str], budg
         sections.append(snippet)
         remaining -= len(snippet)
     return "\n".join(sections)
+
+
+def shared_workspace_diff(rec: DelegationSessionRecord, max_chars: int = 60000) -> dict[str, object]:
+    """Tracked changes in the actual workspace, not attributed to a single round."""
+    root = Path(rec.workspace_dir)
+    if not rec.workspace_dir or not root.is_absolute() or not root.is_dir():
+        return {"available": False, "error": "工作目录不可用"}
+    try:
+        args = ["-c", "core.quotepath=false", "diff", "--no-ext-diff", "--no-textconv"]
+        diff = run_git(root, [*args, "HEAD", "--", "."])
+        if diff.returncode:
+            diff = run_git(root, [*args, "--", "."])
+        if diff.returncode:
+            return {"available": False, "error": "工作目录没有可用的 Git 差异"}
+        status = run_git(root, ["-c", "core.quotepath=false", "status", "--short", "--", "."])
+        return {"available": True, "shared": True, "worktree_path": str(root),
+                "status_lines": status.stdout.splitlines()[:200], "diff": diff.stdout[:max_chars],
+                "truncated": len(diff.stdout) > max_chars or len(status.stdout.splitlines()) > 200}
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"available": False, "error": str(exc)}
 
 
 def get_session_worktree_diff(

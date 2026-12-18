@@ -602,3 +602,36 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
   .topbar-tabs { order: 3; width: 100%; justify-content: center; }
   .topbar-tabs .seg-tab { flex: 1; justify-content: center; }
 }
+
+.review-panel {
+  width:min(540px,94vw); max-height:88vh; border:1px solid var(--bd-1); border-radius:14px;
+  padding:0; background:var(--bg-1); color:var(--fg-1); font:13px/1.6 var(--font-ui);
+  box-shadow:0 16px 60px #0002; overflow-wrap:anywhere;
+}
+.review-panel::backdrop {background:#16233555}
+.review-panel header {display:flex;align-items:center;justify-content:space-between;padding:12px 16px;
+  background:var(--bg-1);border-bottom:1px solid var(--bd-1);position:sticky;top:0;z-index:1}
+.review-panel section {padding:14px}
+.review-panel article {padding:12px;background:var(--bg-2);color:var(--fg-2);border-radius:9px;margin:8px 0}
+.review-panel article strong {color:var(--fg-1)}
+.review-panel article b {color:var(--warn)}
+.review-panel label {display:flex;align-items:center;gap:6px;margin:6px 0}
+.review-panel .action-btn {margin:3px}
+.review-panel .action-btn, .project-fold { color:var(--fg-0); background:var(--bg-2); border:0; border-radius:6px; padding:6px 9px; cursor:pointer }
+.project-fold { width:100%; text-align:left; margin:4px 0; color:var(--fg-1); font-weight:600 }
+.project-fold:hover, .review-panel .action-btn:hover { background:var(--accent-bg) }
+.result-summary { font-size:12px; color:var(--fg-1); background:var(--bg-1); padding:7px 14px; overflow:auto; max-height:24vh; flex:none; overflow-wrap:anywhere }
+.result-summary summary {cursor:pointer}
+.dh-actions,.topbar-right,.topbar-row {flex-wrap:wrap}
+.proj-bar .btn-ghost {white-space:nowrap}
+@media(max-width:1050px) {
+  .detail-head {flex-direction:column; align-items:stretch; gap:5px; padding:7px 10px}
+  .dh-info {flex:auto}
+  .dh-actions {gap:4px}
+}
+@media(max-width:540px) {
+  .topbar-right {width:100%; gap:4px}
+  .quota-pill {margin-right:auto}
+  .composer-opts {flex-wrap:wrap; min-width:0}
+  .detail-head {max-height:28vh;overflow:auto}
+}

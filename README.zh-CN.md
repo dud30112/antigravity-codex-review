@@ -1,26 +1,25 @@
-# antigravity-codex-review
+# Codex Review 0.3.0
 
-> 专为 **Google Antigravity 2.0（`agy`）** 打造的原生 MCP App 插件：调用本机 **OpenAI Codex** 对代码、数学推导与技术文档进行只读复核、隔离委派与零 Token 实时监控。
+在 Antigravity 的侧栏或全屏面板中进行代码、公式和文档复核，也可以直接委派任务、追问和管理本机 Codex 会话。
 
-[English](./README.md)
+## 日常使用
 
-## 核心特性
+1. 打开 **Codex Review**，选择项目或使用“当前目录”，点击新建会话。核对工作目录后选择执行模式。
+2. 只读复核选 `read-only`，同目录串行修改选 `workspace-write`，需要 Git 隔离时选 `worktree`。追问沿用原会话和执行模式。共享工作区的 Diff 可能包含其他任务的修改。
+3. 在列表中按项目折叠，或按时间、状态排序。支持置顶、委派与本地来源筛选、异常筛选、搜索、分页、归档和恢复。置顶与折叠保存在当前面板的浏览器存储内。排序作用于已加载的会话。
+4. 查看任务阶段、最后活动时间和最新结果，复制回复或回传给 Antigravity。审查结果支持 KaTeX、P0/P1/P2 统计、命令折叠和按文件浏览 Diff。
 
-- **Antigravity 原生深度特化**：
-  - 支持侧边栏（`aux_pane`，自动隐藏遮挡底栏的悬浮输入框）与全局全屏视图（`global`）自适应布局；
-  - 点击变更文件或 Diff 标题栏，直接调用 `com.google.antigravity/toggle-aux-pane` 在 Antigravity 中打开对应文件；
-  - 每条 Codex 复核回复支持一键 **“回传给 Antigravity”** 与 **“附加到上下文”**；
-  - 原生继承 Antigravity 宿主 CSS 变量，完美适配浅色 / 深色主题。
-- **轻量化与极速首屏**：
-  - 使用 **Preact + TypeScript + Vite 单文件构建**，替换重型 React + Highlight.js 运行时；
-  - **0-RTT 首屏渲染**：`open_codex_review` 直接内嵌首屏 25 条会话、配置与缓存配额，省去二次往返；
-  - 服务端 **HTML `mtime_ns` 内存缓存** + 自动失效的列表/模型目录缓存（实测首屏后端提速 **4.9x**，HTML 资源读取提速 **38x**）；
-  - **52 周活动热力图（Overview）** 按需懒加载，不拖慢冷启动。
-- **代码 + 数学公式 / 非代码内容全场景复核**：
-  - 内置 **KaTeX** 行内与块级公式渲染（精简保留核心 10 套数学 `woff2` 字体 + `font-display: swap` 无阻塞渲染），支持复核论文推导、物理/数学公式与方案文档；
-  - 自动高亮 **`P0 / P1 / P2`** 严重级别徽章、折叠思考摘要与命令输出、文件级折叠 Worktree Diff 审阅。
-- **完整保留全部管理能力**：
-  - 会话搜索、运行中/已归档筛选、分页加载、归档/恢复、永久删除、无效会话批量清理、项目管理、Worktree Diff 查看与清理、实时配额查看、模型/思考深度/路由策略设置及 Doctor 环境诊断。
+## 项目与额度
+
+- 分发按工作路径绑定桌面项目，不自动创建、移动侧边分组。可在设置关闭桌面同步或 SQLite 兼容写入。已有分组保持原样。
+- “归属诊断”查看单条会话，“会话整理”扫描 Review 的委派记录。勾选操作后先预览，再确认。预览有效期 5 分钟，执行前重新核验。可撤销的操作按记录恢复，原组内顺序可能变化。
+- 面板可见时，有运行任务每 15 秒查询额度，空闲每 60 秒查询。点击额度查看详情并刷新。Plus 和 Pro 按实际窗口时长展示，默认 5 小时预警 20%，周预警 15%，周额度降级需单独开启。
+- 首屏包含 25 条会话、设置和可用的额度数据。实时账户身份确认前暂不展示旧额度。运行中列表跳过短期缓存，概览按需加载。
+- Windows 命令文本优先 UTF-8，必要时尝试本机代码页。Codex JSON 继续使用 UTF-8。预览按完整字符截断。
+
+## 从 Orbit 迁移
+
+插件 ID 为 `antigravity-codex-review`，MCP 服务键为 `cr`，面板入口为 `open_codex_review`。插件独立读取本机 Codex 会话，设置和委派元数据使用自己的 `PLUGIN_DATA`。安装不覆盖 Orbit，不自动搬迁旧任务、配置或工作树。旧任务请在原插件完成，避免两个面板同时操作同一会话。
 
 ## 快速安装
 
@@ -37,6 +36,23 @@ git clone https://github.com/dud30112/antigravity-codex-review.git
 cd antigravity-codex-review
 ./scripts/install.sh
 ```
+
+## 自行维护
+
+使用 Python 3.11+ 和支持 TypeScript 类型擦除的 Node.js。后端位于 `server/`，面板位于 `ui/src/`。以下命令在 Review 仓库根目录运行，建议使用独立虚拟环境。
+
+```bash
+python -m pip install -e ".[dev]"
+npm --prefix ui ci
+npm --prefix ui run typecheck
+npm --prefix ui run build
+python -m pytest -q tests
+node --experimental-strip-types --test ui/quotaPoller.test.mjs ui/sessionView.test.mjs
+node tests/test_markdown.mjs
+python scripts/bench.py
+```
+
+构建会更新 `dist/index.html`。发布时同步插件清单、Python 包、前端包和锁文件、MCP 服务端与客户端、桌面 RPC 客户端的版本。重新运行安装脚本即可更新本地文件。已加载的旧进程会在下次加载插件时切换版本。
 
 ## 开源致谢与协议
 

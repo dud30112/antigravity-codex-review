@@ -5,7 +5,7 @@ Invoked by Antigravity (Gemini) via `run_command`:
 - Selects the model and reasoning effort from persisted routing settings
 - Supports same-workspace serial handoff (`workspace-write`), `read-only` review, or parallel `worktree` isolation
 - Sets Codex thread title with `agy: ` prefix via official `thread/name/set` and binds/creates Codex Desktop project
-- Writes live delegation metadata + PID to `${PLUGIN_DATA}` for zero-token monitoring in Codex Orbit
+- Writes live delegation metadata + PID to `${PLUGIN_DATA}` for zero-token monitoring in Codex Review
 - Prints ONLY a compact low-context JSON summary on exit (never raw command stdout)
 """
 
@@ -31,8 +31,10 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+from server.command_output import decode_output
 from server.codex_desktop import (
     ensure_codex_project_and_bind,
+    prompt_title,
     format_agy_title,
     query_codex_quota,
     read_codex_model_catalog,
@@ -52,7 +54,7 @@ from server.routing_policy import (
     VALID_REASONING_EFFORT_SETTINGS,
     VALID_ROUTING_MODES,
     VALID_TASK_TIERS,
-    OrbitSettings,
+    ReviewSettings,
     RouteDecision,
     RoutingMode,
     TaskTier,
@@ -81,14 +83,7 @@ def _clip(text: str, limit: int) -> str:
 
 
 def _derive_title_from_prompt(prompt: str) -> str:
-    for line in prompt.splitlines():
-        stripped = line.strip()
-        if not stripped:
-            continue
-        stripped = re.sub(r"^(?:goal|task|目标|任务)\s*[:：]\s*", "", stripped, flags=re.IGNORECASE).strip()
-        if stripped:
-            return format_agy_title(stripped[:60])
-    return format_agy_title("Codex Task")
+    return format_agy_title(prompt_title(prompt))
 
 
 def _is_git_repo(cwd: Path) -> bool:
@@ -291,12 +286,22 @@ def _read_prompt(args: argparse.Namespace) -> str:
     return ""
 
 
-def _remaining_5h(quota: dict[str, Any]) -> float | None:
+def _remaining_5h(quota: dict[str, Any], period: int = 300) -> float | None:
     codex = quota.get("codex")
-    primary = codex.get("primary") if isinstance(codex, dict) else None
-    remaining = primary.get("remaining_percent") if isinstance(primary, dict) else None
-    if isinstance(remaining, (int, float)) and not isinstance(remaining, bool) and isfinite(remaining):
-        return float(remaining)
+    if not isinstance(codex, dict) or codex.get("source") in ("rollout_cache", "account_cache"):
+        return None
+    for key in ("primary", "secondary"):
+        window = codex.get(key)
+        if not isinstance(window, dict):
+            continue
+        minutes = window.get("window_minutes")
+        if minutes is None:
+            minutes = 300 if key == "primary" else 10080
+        if minutes != period:
+            continue
+        remaining = window.get("remaining_percent")
+        if isinstance(remaining, (int, float)) and not isinstance(remaining, bool) and isfinite(remaining):
+            return float(remaining)
     return None
 
 
@@ -396,12 +401,13 @@ def _write_full_output(outputs_dir: Path, run_id: str, text: str) -> str | None:
 
 
 def _resolve_settings_route(
-    settings: OrbitSettings,
+    settings: ReviewSettings,
     routing_mode: RoutingMode,
     task_tier: TaskTier,
     isolation_mode: str,
     quota_remaining_5h: float | None = None,
     reasoning_effort_override: str | None = None,
+    weekly: float | None = None,
     extra_efforts: list[str] | None = None,
 ) -> RouteDecision:
     return resolve_route(
@@ -410,6 +416,8 @@ def _resolve_settings_route(
         isolation_mode=isolation_mode,
         default_model=settings.default_model,
         escalation_model=settings.escalation_model,
+        weekly_remaining=weekly if settings.weekly_guardrail else None,
+        weekly_threshold=settings.quota_warn_7d,
         quota_remaining_5h=quota_remaining_5h,
         quota_guardrail_enabled=settings.quota_guardrail_enabled,
         quota_guardrail_threshold_pct=settings.quota_guardrail_threshold_pct,
@@ -420,7 +428,7 @@ def _resolve_settings_route(
 
 def _plan_route(
     args: argparse.Namespace,
-    settings: OrbitSettings,
+    settings: ReviewSettings,
     store: DelegationStore,
     extra_efforts: list[str] | None = None,
 ) -> dict[str, Any]:
@@ -433,15 +441,16 @@ def _plan_route(
     quota = None
     if remaining is None and (
         decision.requires_confirmation
-        or (active_mode == "silent_best" and settings.quota_guardrail_enabled and tier in ("standard", "complex"))
+        or (active_mode == "silent_best" and (settings.quota_guardrail_enabled or settings.weekly_guardrail) and tier in ("standard", "complex"))
     ):
         quota = query_codex_quota(
             codex_bin=args.codex_bin, data_dir=store.data_dir, use_cache=True, max_age_seconds=60.0,
         )
         remaining = _remaining_5h(quota)
-        if remaining is not None:
+        if remaining is not None or settings.weekly_guardrail:
             decision = _resolve_settings_route(
                 settings, active_mode, tier, args.mode, remaining, args.reasoning_effort, extra_efforts=extra_efforts,
+                weekly=_remaining_5h(quota, 10080),
             )
     elif decision.guardrail_triggered:
         quota = {
@@ -504,6 +513,7 @@ def run_delegation(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         quota = query_codex_quota(codex_bin=args.codex_bin)
         return 0, quota
 
+    args.no_desktop_project_sync = args.no_desktop_project_sync or not settings.desktop_sync_enabled
     existing_rec = store.get_by_session_id(args.session_id, verify_liveness=False) if args.session_id else None
     reserved_round = None
     if args.run_id:
@@ -530,7 +540,7 @@ def run_delegation(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         )
         route = _resolve_settings_route(
             settings, routing_mode, task_tier, isolation_mode, _remaining_5h(quota),
-            args.reasoning_effort, extra_efforts=catalog_efforts,
+            args.reasoning_effort, extra_efforts=catalog_efforts, weekly=_remaining_5h(quota, 10080),
         )
         return 0, {"status": "needs_confirmation", **route.to_dict(), "quota": quota}
 
@@ -556,7 +566,7 @@ def run_delegation(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
 
 def _execute_delegation(
     args: argparse.Namespace,
-    settings: OrbitSettings,
+    settings: ReviewSettings,
     store: DelegationStore,
     existing_rec: DelegationSessionRecord | None,
     reserved_round: DelegationRoundRecord | None,
@@ -602,7 +612,7 @@ def _execute_delegation(
         not args.dry_run
         and cli_model is None
         and route.routing_mode == "silent_best"
-        and settings.quota_guardrail_enabled
+        and (settings.quota_guardrail_enabled or settings.weekly_guardrail)
     ):
         quota = query_codex_quota(
             codex_bin=codex_bin, data_dir=store.data_dir, use_cache=True, max_age_seconds=60.0,
@@ -610,6 +620,7 @@ def _execute_delegation(
         route = _resolve_settings_route(
             settings, route.routing_mode, route.task_tier, isolation_mode,
             _remaining_5h(quota), args.reasoning_effort, extra_efforts=eff_catalog_efforts,
+            weekly=_remaining_5h(quota, 10080),
         )
     model = cli_model or route.model
     reasoning_effort, effort_warning = _reconcile_effort_for_model(model, route.reasoning_effort, eff_catalog)
@@ -655,7 +666,7 @@ def _execute_delegation(
         exec_cwd = existing_wt
 
     skip_git_check = not _is_git_repo(exec_cwd) if not args.dry_run else False
-    tmp_dir = Path(tempfile.mkdtemp(prefix="codex-orbit-"))
+    tmp_dir = Path(tempfile.mkdtemp(prefix="codex-review-"))
     last_msg_file = tmp_dir / "last_message.txt"
 
     cmd = build_codex_command(
@@ -738,8 +749,13 @@ def _execute_delegation(
     stderr_fh = stderr_file.open("w+", encoding="utf-8", errors="replace")
 
     creationflags = (subprocess.CREATE_NEW_PROCESS_GROUP | getattr(subprocess, "CREATE_NO_WINDOW", 0)) if sys.platform == "win32" else 0
+    child_env = None
+    if sys.platform == "win32":
+        child_env = os.environ.copy()
+        child_env.setdefault("PYTHONIOENCODING", "utf-8")
     proc = subprocess.Popen(
         cmd,
+        env=child_env,
         cwd=str(exec_cwd),
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
@@ -782,7 +798,7 @@ def _execute_delegation(
         def _worker() -> None:
             nonlocal early_title_info, early_project_info, early_sync_error
             try:
-                want_title = agy_title if (round_rec.round_index == 1 or args.title) else None
+                want_title = agy_title if ((not args.session_id and round_rec.round_index == 1) or args.title) else None
                 p_info = ensure_codex_project_and_bind(
                     workspace_dir,
                     bound_session_id,
@@ -931,7 +947,7 @@ def _execute_delegation(
     raw_err = ""
     try:
         if stderr_file.is_file():
-            raw_err = stderr_file.read_text(encoding="utf-8", errors="replace").strip()
+            raw_err = decode_output(stderr_file.read_bytes()).strip()
             stderr_text = raw_err[-4000:] if len(raw_err) > 4000 else raw_err
     except OSError:
         pass
@@ -966,7 +982,7 @@ def _execute_delegation(
         warning_note = f"{warning_note} {effort_warning}".strip() if warning_note else effort_warning
     bound_sid = state["session_id"]
     if bound_sid and not args.no_desktop_project_sync:
-        need_title = (round_rec.round_index == 1 or args.title) and not (
+        need_title = ((not args.session_id and round_rec.round_index == 1) or args.title) and not (
             title_sync_info and title_sync_info.get("via_rpc")
         )
         final_sync_sqlite = settings.sync_codex_desktop_sqlite
@@ -986,6 +1002,8 @@ def _execute_delegation(
             sync_sqlite=final_sync_sqlite,
             thread_title=agy_title if need_title else None,
         )
+        if codex_project_info.get("warnings"):
+            warning_note = " ".join([warning_note or "", *codex_project_info["warnings"]]).strip()
         if need_title and isinstance(codex_project_info, dict) and codex_project_info.get("title_sync"):
             title_sync_info = codex_project_info["title_sync"]
 
@@ -1079,7 +1097,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--session-id", default=None, help="Existing Codex session UUID for multi-turn follow-up")
     parser.add_argument("--run-id", help="Use an already registered pending delegation round")
-    parser.add_argument("--source-model", default="Gemini", help="Label of delegating model shown in Codex Orbit")
+    parser.add_argument("--source-model", default="Gemini", help="Label of delegating model shown in Codex Review")
     parser.add_argument("--model", default=None, help="Override the model selected by the routing policy")
     extra_efforts = _catalog_efforts()
     allowed_efforts = tuple(dict.fromkeys([*VALID_EFFORTS, *extra_efforts]))
@@ -1124,7 +1142,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Return the route and quota for confirmation when automatic routing requires it",
     )
-    parser.add_argument("--get-settings", action="store_true", help="Print persisted Orbit settings and exit")
+    parser.add_argument("--get-settings", action="store_true", help="Print persisted Review settings and exit")
     parser.add_argument("--set-default-model", help="Persist the default model slug (empty resets the default)")
     parser.add_argument("--set-escalation-model", help="Persist the escalation model slug (empty resets the default)")
     parser.add_argument(
@@ -1147,13 +1165,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help=f"Maximum characters in JSON final_summary (default: {MAX_FINAL_SUMMARY_CHARS}; full output is always saved to file)",
     )
     parser.add_argument("--quota-remaining-5h", type=float, help="Override remaining quota percent for --plan-route")
-    parser.add_argument("--doctor", action="store_true", help="Check the Orbit installation and Codex runtime")
-    parser.add_argument("--prune-worktrees", action="store_true", help="Remove idle Orbit worktrees")
+    parser.add_argument("--doctor", action="store_true", help="Check the Review installation and Codex runtime")
+    parser.add_argument("--prune-worktrees", action="store_true", help="Remove idle Review worktrees")
     parser.add_argument("--title", default=None, help="Short session title (auto-prefixed with 'agy: ')")
     parser.add_argument("--prompt", default=None, help="Task prompt text (or '-' to read from stdin)")
     parser.add_argument("--prompt-file", default=None, help="Read task prompt from a UTF-8 file")
     parser.add_argument("--delete-prompt-file", action="store_true", help="Delete --prompt-file after reading it")
-    parser.add_argument("--data-dir", default=None, help="Override Codex Orbit plugin data directory")
+    parser.add_argument("--data-dir", default=None, help="Override Codex Review plugin data directory")
     parser.add_argument("--codex-bin", default=None, help="Override path to codex executable")
     parser.add_argument("--timeout", type=int, default=1800, help="Timeout in seconds (default: 1800)")
     parser.add_argument(

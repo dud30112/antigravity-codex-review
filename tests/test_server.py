@@ -9,10 +9,12 @@ from server.delegation_store import DelegationStore, runtime_pointer_path
 from server.main import APP_URI, create_server
 
 
-def test_server_tools_and_0rtt_open(tmp_path: Path) -> None:
+def test_server_tools_and_0rtt_open(tmp_path: Path, monkeypatch) -> None:
     html_file = tmp_path / "index.html"
     html_file.write_text("<!doctype html><html><body>v1</body></html>", encoding="utf-8")
 
+    # Keep background quota queries out of tests that patch process creation.
+    monkeypatch.setattr("server.main.read_cached_codex_quota", lambda **kw: ({"codex": {"available": True}}, True))
     srv = create_server(
         sessions_dir=tmp_path / "sessions",
         html_path=html_file,
@@ -24,6 +26,7 @@ def test_server_tools_and_0rtt_open(tmp_path: Path) -> None:
     expected = {
         "open_codex_review",
         "review_bootstrap",
+        "review_organization",
         "review_list_sessions",
         "review_create_project",
         "review_get_session_detail",
@@ -104,8 +107,10 @@ def test_c1_startup_grace_period_preserves_reserved_round(tmp_path: Path) -> Non
     assert records[0].rounds[0].status == "running"
 
 
-def test_m6_bootstrap_does_not_pollute_list_cache(tmp_path: Path) -> None:
+def test_m6_bootstrap_does_not_pollute_list_cache(tmp_path: Path, monkeypatch) -> None:
     """Calling review_bootstrap(include_overview=True) must never mutate cached _session_list_payload."""
+    # Keep background quota queries out of tests that patch process creation.
+    monkeypatch.setattr("server.main.read_cached_codex_quota", lambda **kw: ({"codex": {"available": True}}, True))
     srv = create_server(
         sessions_dir=tmp_path / "sessions",
         html_path=tmp_path / "index.html",
@@ -181,3 +186,39 @@ def test_all_mcp_tool_names_fit_antigravity_64_char_limit(tmp_path: Path) -> Non
     for tool in tools:
         full_name = prefix + tool.name
         assert pattern.match(full_name), f"{full_name} ({len(full_name)} chars) violates Antigravity 64-char limit"
+
+
+def test_release_identity():
+    import json
+    import tomllib
+    root = Path(__file__).resolve().parents[1]
+
+    def load(name):
+        return json.loads((root / name).read_text(encoding="utf-8"))
+
+    version = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+    for file in ("plugin.json", "ui/package.json", "ui/package-lock.json"):
+        assert load(file)["version"] == version
+    assert load("plugin.json")["name"] == "antigravity-codex-review"
+    assert list(load("mcp_config.json")["mcpServers"]) == ["cr"]
+    assert version in (root / "dist/index.html").read_text(encoding="utf-8")
+
+
+def test_assignment_settings_and_filters(tmp_path, monkeypatch):
+    from server.models import SessionSummary
+
+    sessions = [
+        SessionSummary(session_id=str(i), title="任务", project_dir=str(tmp_path), project_name="测试",
+                       is_delegated=i < 2, activity="failed" if i == 1 else "completed")
+        for i in range(3)
+    ]
+    monkeypatch.setattr("server.main.SessionStore.list_sessions", lambda *a, **kw: sessions)
+    srv = create_server(sessions_dir=tmp_path / "sessions", data_dir=tmp_path / "data")
+    tools = {t.name: t.fn for t in srv._tool_manager.list_tools()}
+    for status, ids in (("delegated", ["0", "1"]), ("local", ["2"]), ("failed", ["1"])):
+        rows = tools["review_list_sessions"](status=status).structured_content["sessions"]
+        assert [s["session_id"] for s in rows] == ids
+    patch = dict(quota_warn_5h=25, quota_warn_7d=12, weekly_guardrail=True, desktop_sync_enabled=False)
+    tools["review_update_settings"](**patch)
+    saved = tools["review_get_settings"]().structured_content
+    assert {key: saved[key] for key in patch} == patch

@@ -1,4 +1,4 @@
-"""Windows-safe process tree termination for active Codex Orbit delegations."""
+"""Windows-safe process tree termination for active Codex Review delegations."""
 
 from __future__ import annotations
 
@@ -151,7 +151,7 @@ def cancel_delegation(
     *,
     session_id: str | None = None,
     run_id: str | None = None,
-    reason: str = "Cancelled from Codex Orbit.",
+    reason: str = "Cancelled from Codex Review.",
 ) -> CancelResult:
     """Cancel a running delegation round and terminate its process tree."""
     rec = None

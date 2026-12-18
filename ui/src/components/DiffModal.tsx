@@ -75,8 +75,8 @@ export function DiffModal({ locale, diff, loading, onClose, onOpenFile, onRemove
                 </span>
               )}
             </div>
-            {diff?.branch && (
-              <div class="muted mono small truncate">{diff.branch} · {diff.worktree_path}</div>
+            {(diff?.shared || diff?.branch) && (
+              <div class="muted mono small truncate">{diff.shared ? "共享工作区 · 可能包含其他任务的更改" : diff.branch} · {diff.worktree_path}</div>
             )}
           </div>
           <div class="modal-head-actions">
@@ -90,7 +90,7 @@ export function DiffModal({ locale, diff, loading, onClose, onOpenFile, onRemove
                 </button>
               </>
             )}
-            {onRemoveWorktree && diff?.available && (
+            {onRemoveWorktree && diff?.available && !diff.shared && (
               <button
                 type="button"
                 class="btn-danger-ghost btn-xs"

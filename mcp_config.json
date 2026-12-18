@@ -1,6 +1,6 @@
 {
   "mcpServers": {
-    "codex_review": {
+    "cr": {
       "command": "${PLUGIN_ROOT}/.venv/Scripts/python.exe",
       "args": [
         "-u",

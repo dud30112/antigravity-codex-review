@@ -23,6 +23,8 @@ def _load_create_server(repo_root: Path):
     module = importlib.util.module_from_spec(spec)
     sys.modules["server.main"] = module
     spec.loader.exec_module(module)
+    # Keep network latency out of the local data-loading benchmark.
+    module.read_cached_codex_quota = lambda **_: ({"codex": {"available": True}}, True)
     return module.create_server
 
 
@@ -58,7 +60,7 @@ def main() -> None:
     print(f"Old disk read:   {old_read_ms:.3f} ms/open")
     print(f"New mtime cache: {new_read_ms:.3f} ms/open ({old_read_ms / max(new_read_ms, 0.001):.1f}x faster)")
 
-    print("\n=== First-Paint Backend Flow (Open -> First Render Data) ===")
+    print("\n=== Warm backend calls (no host rendering, same page size) ===")
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)
 
@@ -76,7 +78,7 @@ def main() -> None:
         new_first_ms = (time.perf_counter() - t0) * 1000.0 / 5
         new_payload_bytes = len(json.dumps(res_new.structured_content, ensure_ascii=False).encode("utf-8"))
 
-        # Benchmark Old (2-step: open_codex_orbit + orbit_bootstrap(limit=100))
+        # Benchmark Old (2-step: open_codex_orbit + orbit_bootstrap(limit=25))
         if OLD_ROOT.exists():
             old_create = _load_create_server(OLD_ROOT)
             old_srv = old_create(data_dir=tmp_path / "old_data", warmup=False)
@@ -85,19 +87,19 @@ def main() -> None:
             boot_old_fn = old_tools["orbit_bootstrap"].fn
 
             open_old_fn()
-            boot_old_fn()
+            boot_old_fn(limit=25)
             t0 = time.perf_counter()
             for _ in range(5):
                 _ = open_old_fn()
-                res_old = boot_old_fn()
+                res_old = boot_old_fn(limit=25)
             old_first_ms = (time.perf_counter() - t0) * 1000.0 / 5
             old_payload_bytes = len(json.dumps(res_old.structured_content, ensure_ascii=False).encode("utf-8"))
 
-            print(f"Old (open + bootstrap 100):     {old_first_ms:.2f} ms | payload {old_payload_bytes / 1024:.1f} KB")
-            print(f"New (0-RTT open 25 sessions):   {new_first_ms:.2f} ms | payload {new_payload_bytes / 1024:.1f} KB")
-            print(f"Backend First-Paint Speedup:    {old_first_ms / max(new_first_ms, 0.01):.2f}x")
+            print(f"Old (open + bootstrap 25):     {old_first_ms:.2f} ms | payload {old_payload_bytes / 1024:.1f} KB")
+            print(f"New (embedded open 25 sessions):   {new_first_ms:.2f} ms | payload {new_payload_bytes / 1024:.1f} KB")
+            print(f"Warm backend ratio:    {old_first_ms / max(new_first_ms, 0.01):.2f}x")
         else:
-            print(f"New (0-RTT open 25 sessions):   {new_first_ms:.2f} ms | payload {new_payload_bytes / 1024:.1f} KB")
+            print(f"New (embedded open 25 sessions):   {new_first_ms:.2f} ms | payload {new_payload_bytes / 1024:.1f} KB")
 
 
 if __name__ == "__main__":

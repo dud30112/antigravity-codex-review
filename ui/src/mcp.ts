@@ -19,7 +19,7 @@ class McpBridge {
   private onThemeCb: ((theme: string) => void) | null = null;
 
   constructor() {
-    this.app = new App({ name: 'Codex Review', version: '0.2.0' }, {});
+    this.app = new App({ name: 'Codex Review', version: '0.3.0' }, {});
   }
 
   public async connect(

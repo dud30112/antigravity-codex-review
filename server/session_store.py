@@ -105,6 +105,27 @@ def _round_to_synthetic_turn(rnd: DelegationRoundRecord, round_index: int) -> Tu
     )
 
 
+def _revision(rec: DelegationSessionRecord | None) -> str:
+    """A new round or phase can be saved in the same Windows clock tick."""
+    if not rec or not rec.rounds:
+        return rec.updated_at if rec else ""
+    latest = rec.rounds[-1]
+    return f"{rec.updated_at}:{latest.run_id}:{latest.status}:{latest.pid}:{latest.child_pid}:{rec.archived}"
+
+
+def _activity(rec: DelegationSessionRecord, observed: str | None = None) -> str:
+    if not rec.rounds:
+        return "unknown"
+    latest = rec.rounds[-1]
+    if latest.status != "running":
+        return latest.status
+    if not latest.pid and not latest.child_pid:
+        return "queued"
+    if not latest.child_pid or not rec.session_id:
+        return "starting"
+    return observed or "running"
+
+
 def _synthetic_summary_from_delegation(rec: DelegationSessionRecord) -> SessionSummary:
     project_dir, project_name = _normalize_project_dir(rec.workspace_dir)
     latest = rec.rounds[-1] if rec.rounds else None
@@ -128,7 +149,9 @@ def _synthetic_summary_from_delegation(rec: DelegationSessionRecord) -> SessionS
         git_branch=rec.worktree_branch,
         model=latest.model if latest else None,
         reasoning_effort=latest.reasoning_effort if latest else None,
-        originator="Codex Orbit",
+        activity=_activity(rec),
+        task_started_at=latest.started_at if latest else None,
+        originator="Codex Review",
         status=_map_delegation_status(latest.status) if latest else "idle",
         round_count=len(rec.rounds),
         command_count=sum(r.command_count for r in rec.rounds),
@@ -196,7 +219,7 @@ def _merge_turns_with_delegation(
     pending_rounds: list[DelegationRoundRecord] = []
     for rnd in unmatched_rounds:
         idx = next(iter(available_indices), None)
-        if rnd.source_model == "Orbit":
+        if rnd.source_model == "Codex Review":
             # A follow-up in a direct Codex session can have earlier, unmatched turns.
             # Rollout timestamps can be rounded to whole seconds.
             idx = next((
@@ -244,7 +267,7 @@ def _apply_round_to_turn(turn: TurnDetail, rnd: DelegationRoundRecord) -> TurnDe
     elif rnd.status == "cancelled" and turn.status != "aborted":
         updates["status"] = "aborted"
         updates["error_reason"] = rnd.error_summary or "Cancelled by user."
-    elif rnd.status == "failed" and rnd.error_code:
+    elif rnd.status == "failed":
         updates["status"] = "aborted"
         updates["error_reason"] = rnd.error_summary or turn.error_reason
     return turn.model_copy(update=updates)
@@ -265,7 +288,13 @@ def _merge_summary_with_delegation(
         "worktree_path": rec.worktree_path,
         "round_count": round_count,
     }
-    if rec.title and not summary.title.lower().startswith("agy:"):
+    # A later Desktop turn supersedes a finished delegation in the same conversation.
+    current = (latest.status == "running" or not summary.task_started_at or
+               (latest.ended_at or latest.started_at)[:19] >= summary.task_started_at[:19])
+    if current:
+        updates["activity"] = _activity(rec, summary.activity)
+        updates["task_started_at"] = latest.started_at
+    if rec.title and not summary.indexed_title and not summary.title.lower().startswith("agy:"):
         updates["title"] = rec.title
     if rec.workspace_dir:
         project_dir, project_name = _normalize_project_dir(rec.workspace_dir)
@@ -280,8 +309,10 @@ def _merge_summary_with_delegation(
     if latest.status == "running":
         updates["status"] = "running"
         updates["active_run_id"] = latest.run_id
-    elif latest.status == "cancelled":
+    elif current and latest.status in ("failed", "cancelled"):
         updates["status"] = "aborted"
+    elif current and latest.status == "completed":
+        updates["status"] = "completed"
     if rec.updated_at and (not summary.updated_at or rec.updated_at > summary.updated_at):
         updates["updated_at"] = rec.updated_at
     return summary.model_copy(update=updates)
@@ -396,7 +427,7 @@ class SessionStore:
     def _get_delegation(self, session_id: str) -> DelegationSessionRecord | None:
         if self.delegation_store is None:
             return None
-        # Orbit launches return a run ID before Codex assigns the canonical thread ID.
+        # Review launches return a run ID before Codex assigns the canonical thread ID.
         if session_id.startswith("run-"):
             delegation = self.delegation_store.get_by_run_id(session_id, verify_liveness=True)
             if delegation is not None:
@@ -485,7 +516,7 @@ class SessionStore:
         title = self._index_titles.get(summary.session_id)
         if title:
             is_delegated = title.lower().startswith("agy:")
-            updates.update(title=title, is_delegated=is_delegated, source_model="Gemini" if is_delegated else None)
+            updates.update(title=title, indexed_title=True, is_delegated=is_delegated, source_model="Gemini" if is_delegated else None)
         if summary.status == "running" and mtime_ns > 0:
             now = time.time() if now_ts is None else now_ts
             if now - mtime_ns / 1e9 > STALE_RUNNING_SECONDS:
@@ -587,7 +618,7 @@ class SessionStore:
         seen_session_ids: set[str] = set()
 
         # Quick lookup of session IDs present in the opposite directory (active vs archived)
-        # so Desktop archive/unarchive stays bidirectionally consistent with Orbit delegations.
+        # so Desktop archive/unarchive stays bidirectionally consistent with Review delegations.
         other_names = [path.name for _, path in other_files]
         other_cached_ids: set[str] = set()
         for _, path in other_files:
@@ -652,7 +683,7 @@ class SessionStore:
             if key in seen_session_ids:
                 continue
             if not archived:
-                # Hide Orbit-archived delegations and delegations whose rollout moved to archived_sessions/.
+                # Hide Review-archived delegations and delegations whose rollout moved to archived_sessions/.
                 if rec.archived or _exists_in_other(rec.session_id):
                     continue
             else:
@@ -783,7 +814,7 @@ class SessionStore:
     def _get_session_detail(self, session_id: str, *, now_ts: float | None) -> tuple[SessionDetail | None, str]:
         self._refresh_session_index()
         delegation = self._get_delegation(session_id)
-        meta_ts = delegation.updated_at if delegation else ""
+        meta_ts = _revision(delegation)
         resolved_sid = delegation.session_id if (delegation and delegation.session_id) else session_id
 
         path, path_archived = (
@@ -829,7 +860,7 @@ class SessionStore:
     ) -> tuple[SessionDelta | None, str]:
         self._refresh_session_index()
         delegation = self._get_delegation(session_id)
-        meta_ts = delegation.updated_at if delegation else ""
+        meta_ts = _revision(delegation)
         meta_changed = bool(meta_ts and meta_ts != after_meta_ts)
         resolved_sid = delegation.session_id if (delegation and delegation.session_id) else session_id
 

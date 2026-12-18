@@ -60,6 +60,8 @@ export interface TurnDetail {
 }
 
 export interface SessionSummary {
+  activity?: string | null;
+  task_started_at?: string | null;
   session_id: string;
   title: string;
   project_dir: string;
@@ -130,6 +132,10 @@ export interface ReviewSettings {
   quota_guardrail_enabled: boolean;
   quota_guardrail_threshold_pct: number;
   reasoning_effort: string;
+  quota_warn_5h: number;
+  quota_warn_7d: number;
+  weekly_guardrail: boolean;
+  desktop_sync_enabled: boolean;
   sync_codex_desktop_sqlite: boolean;
   available_models?: ModelCatalogEntry[];
 }
@@ -140,7 +146,9 @@ export interface QuotaWindow {
   remaining_pct?: number | null;
   used_pct?: number | null;
   reset_at?: string | null;
-  resets_at?: string | null;
+  resets_at_local?: string;
+  resets_in?: string;
+  resets_at?: number | null;
   reset_in_text?: string | null;
   window_minutes?: number | null;
 }
@@ -193,6 +201,7 @@ export interface OpenToolResult {
 }
 
 export interface WorktreeDiffPayload {
+  shared?: boolean;
   available: boolean;
   worktree_path?: string;
   branch?: string;
@@ -297,4 +306,17 @@ export interface OverviewPayload {
     short_name: string;
     session_count: number;
   }>;
+}
+
+export interface Assignment {
+  id: string;
+  title: string;
+  folder: string;
+  cwd: string | null;
+  project: string | null;
+  section: string | null;
+  source: string | null;
+  matched: boolean;
+  problems: string[];
+  choices: Record<string, string>;
 }

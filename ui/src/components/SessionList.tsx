@@ -1,0 +1,60 @@
+import { useState } from 'preact/hooks';
+import { activity, orderSessions, readSet, saveSet } from '../sessionView';
+import type { SessionSummary } from '../types';
+import type { Locale } from '../i18n';
+
+import { fmtRelTime, fmtTokens } from '../format';
+
+export function SessionList({ sessions, pinned, order, selectedId, locale, select }: {
+  sessions: SessionSummary[]; pinned: Set<string>; order: string;
+  selectedId: string | null; locale: Locale; select: (id: string) => void;
+}) {
+  const [folded,setFolded] = useState(()=>readSet('folded'));
+  const groups = new Map<string, SessionSummary[]>();
+  for (const item of orderSessions(sessions,pinned,order)) {
+    const key = order === 'project' ? item.project_dir || '未关联项目' : '';
+    if (!groups.has(key)) groups.set(key,[]);
+    groups.get(key)!.push(item);
+  }
+  const toggle = (key: string) => {
+    const next = new Set(folded);
+    if (next.has(key)) next.delete(key); else next.add(key);
+    setFolded(next);
+    saveSet('folded', next);
+  };
+  return <>{Array.from(groups, ([dir, items]) =>
+    <div key={dir}>
+      {dir && <button class="project-fold truncate" title={dir} aria-expanded={!folded.has(dir)} onClick={()=>toggle(dir)}>
+        {folded.has(dir) ? '▸' : '▾'} {items[0].project_name || dir} · {items.length}
+      </button>}
+      {(!dir || !folded.has(dir)) && items.map(s =>
+                  <button
+                    key={s.session_id}
+                    type="button"
+                    class={`session-row ${selectedId === s.session_id ? 'selected' : ''}`}
+                    onClick={() => select(s.session_id)}
+                  >
+                    <div class="sc-row1">
+                      <span class={`dot dot-${s.status}`} />
+                      <span class="sc-title truncate">{pinned.has(s.session_id) && '★ '}{s.title}</span>
+                    </div>
+                    <div class="sc-row2">
+                      <span class="truncate">{activity(s)} · {s.project_name}</span>
+                      <span class="tabular">{fmtRelTime(s.updated_at, locale)}</span>
+                    </div>
+                    <div class="sc-row3">
+                      {s.isolation_mode && (
+                        <span class={`mode-tag mode-${s.isolation_mode}`}>{s.isolation_mode}</span>
+                      )}
+                      {s.changed_file_count > 0 && (
+                        <span class="meta-chip tabular">{s.changed_file_count} files</span>
+                      )}
+                      {s.total_tokens > 0 && (
+                        <span class="meta-chip mono tabular">{fmtTokens(s.total_tokens)}</span>
+                      )}
+                    </div>
+                  </button>
+      )}
+    </div>
+  )}</>;
+}

@@ -1,3 +1,7 @@
+import { Quota } from './components/Quota';
+import { SessionList } from './components/SessionList';
+import { activity, clipText, readSet, saveSet } from './sessionView';
+import { showOrganization } from './organization';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import type {
   BootstrapPayload,
@@ -8,7 +12,7 @@ import type {
   OverviewPayload,
   ProjectEntry,
   QuotaPayload,
-  QuotaWindow,
+
   ReviewSettings,
   SessionDelta,
   SessionDetail,
@@ -46,52 +50,18 @@ import {
   IconTrash,
 } from './components/Icons';
 
-function fmtRelTime(iso?: string | null, locale: Locale = 'zh-CN'): string {
-  if (!iso) return '';
-  const diff = Math.max(0, Date.now() - Date.parse(iso));
-  const sec = Math.floor(diff / 1000);
-  const isZh = locale === 'zh-CN' || locale === 'zh-TW';
-  if (sec < 60) return isZh ? '刚刚' : 'just now';
-  const min = Math.floor(sec / 60);
-  if (min < 60) return isZh ? `${min}分钟前` : `${min}m ago`;
-  const hr = Math.floor(min / 60);
-  if (hr < 24) return isZh ? `${hr}小时前` : `${hr}h ago`;
-  const day = Math.floor(hr / 24);
-  return isZh ? `${day}天前` : `${day}d ago`;
-}
+import { fmtRelTime, fmtTokens } from './format';
 
-function fmtTokens(n: number): string {
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
-  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
-  return String(n);
-}
-
-function readWindowPct(w?: QuotaWindow | null): number | null {
-  if (!w) return null;
-  if (typeof w.remaining_percent === 'number') return Math.round(w.remaining_percent);
-  if (typeof w.remaining_pct === 'number') return Math.round(w.remaining_pct);
-  if (typeof w.used_percent === 'number') return Math.round(100 - w.used_percent);
-  if (typeof w.used_pct === 'number') return Math.round(100 - w.used_pct);
-  return null;
-}
-
-function extractQuotaInfo(q?: QuotaPayload | null): {
-  p5h: number | null;
-  p7d: number | null;
-  tooltip: string;
-} {
-  if (!q) return { p5h: null, p7d: null, tooltip: '' };
-  const c = q.codex;
-  const w5 = c?.primary ?? q.five_hour ?? q.primary ?? null;
-  const w7 = c?.secondary ?? q.seven_day ?? q.secondary ?? null;
-  const p5h = readWindowPct(w5);
-  const p7d = readWindowPct(w7);
-  const parts: string[] = [];
-  if (c?.plan_type) parts.push(`Plan: ${c.plan_type}`);
-  if (p5h !== null) parts.push(`5h: ${p5h}%${w5?.reset_at ? ` (reset ${w5.reset_at})` : ''}`);
-  if (p7d !== null) parts.push(`7d: ${p7d}%${w7?.reset_at ? ` (reset ${w7.reset_at})` : ''}`);
-  if (c?.error || q.error) parts.push(String(c?.error || q.error));
-  return { p5h, p7d, tooltip: parts.join(' · ') };
+function ResultSummary({detail,copy}:{detail:SessionDetail;copy:(text:string)=>void}) {
+  const turn = detail.turns.at(-1);
+  if (!turn || detail.summary.status === 'running') return null;
+  const result = turn.error_reason || turn.assistant_messages.filter(m=>m.phase !== 'commentary').map(m=>m.text).join('\n');
+  if (!result) return null;
+  return <details class="result-summary" key={detail.summary.session_id}>
+    <summary>最新结果 · {turn.changed_file_count} 个文件 · {turn.command_count} 条命令</summary>
+    <p>{clipText(result,240)}</p>
+    <button class="btn-ghost btn-xs" onClick={()=>copy(result)}>复制完整结果</button>
+  </details>;
 }
 
 function mergeDelta(prev: SessionDetail, delta: SessionDelta): SessionDetail {
@@ -144,11 +114,17 @@ export function App() {
   const [archivedCount, setArchivedCount] = useState(0);
   const [settings, setSettings] = useState<ReviewSettings | null>(null);
   const [quota, setQuota] = useState<QuotaPayload | null>(null);
+  const [ready, setReady] = useState(false);
+  const [pinned, setPinned] = useState(() => readSet('pins'));
+  const [preferred, setPreferred] = useState('');
+  const [order, setOrder] = useState('project');
+  const listSeq = useRef(0);
+  const loadedCount = useRef(25);
   const [syncError, setSyncError] = useState(false);
 
   // Filters
   const [query, setQuery] = useState('');
-  const [filterMode, setFilterMode] = useState<'all' | 'running' | 'archived'>('all');
+  const [filterMode, setFilterMode] = useState<'all' | 'running' | 'archived' | 'delegated' | 'local' | 'failed'>('all');
   const [projectFilter, setProjectFilter] = useState('');
   const [loadingList, setLoadingList] = useState(false);
 
@@ -229,6 +205,14 @@ export function App() {
   // Migrate temporary run_id -> canonical session_id seamlessly (fixes M3)
   const migrateSessionId = useCallback((oldId: string, newId: string) => {
     if (!oldId || !newId || oldId === newId) return;
+    setPinned(prev => {
+      if (!prev.has(oldId)) return prev;
+      const ids = new Set(prev);
+      ids.delete(oldId);
+      ids.add(newId);
+      saveSet('pins', ids);
+      return ids;
+    });
     if (draftsRef.current[oldId] && !draftsRef.current[newId]) {
       draftsRef.current[newId] = draftsRef.current[oldId];
       delete draftsRef.current[oldId];
@@ -248,17 +232,8 @@ export function App() {
     setHasMore(Boolean(p.has_more));
     setArchivedCount(p.archived_count ?? 0);
     if (p.settings) setSettings(p.settings);
-    if (p.quota !== undefined) setQuota(p.quota ?? null);
-    if (p.quota_stale) {
-      window.setTimeout(async () => {
-        try {
-          const fresh = await mcpBridge.callTool<QuotaPayload>('review_get_quota', { force_refresh: false });
-          if (fresh) setQuota(fresh);
-        } catch {
-          // silent
-        }
-      }, 1500);
-    }
+    setQuota(p.quota ?? null);
+    setReady(true);
   }, []);
 
   const loadSessions = useCallback(
@@ -271,21 +246,24 @@ export function App() {
       append?: boolean;
       silent?: boolean;
     }) => {
+      const seq = ++listSeq.current;
       if (!opts?.silent) setLoadingList(true);
       try {
         const q = opts?.q ?? query;
         const arch = opts?.archived ?? filterMode === 'archived';
-        const status = opts?.status ?? (filterMode === 'running' ? 'running' : '');
+        const status = opts?.status ?? (filterMode === 'all' || filterMode === 'archived' ? '' : filterMode);
         const proj = opts?.projectDir ?? projectFilter;
         const offset = opts?.offset ?? 0;
         const res = await mcpBridge.callTool<BootstrapPayload>('review_list_sessions', {
           query: q,
-          limit: 25,
+          limit: opts?.silent ? loadedCount.current : 25,
           offset,
           archived: arch,
           project_dir: proj,
           status,
         });
+        if (seq !== listSeq.current) return;
+        loadedCount.current = Math.max(25, offset + res.sessions.length);
         setSessions((prev) =>
           opts?.append
             ? dedupeSessions([...prev, ...(res.sessions ?? [])])
@@ -299,7 +277,7 @@ export function App() {
         if (!opts?.silent) showToast(String(err));
         else setSyncError(true);
       } finally {
-        if (!opts?.silent) setLoadingList(false);
+        if (seq === listSeq.current) setLoadingList(false);
       }
     },
     [query, filterMode, projectFilter, showToast]
@@ -371,7 +349,7 @@ export function App() {
     const handleOpenResult = (sc: OpenToolResult) => {
       if (!mounted) return;
       hostInitReceivedRef.current = true;
-      if (sc.preferred_workspace) setNewWs((prev) => prev || sc.preferred_workspace || '');
+      if (sc.preferred_workspace) setPreferred(sc.preferred_workspace);
       if (sc.initial_query) setQuery(sc.initial_query);
       if (sc.initial_payload) {
         applyBootstrapPayload(sc.initial_payload);
@@ -428,7 +406,7 @@ export function App() {
       void loadSessions({
         q: query,
         archived: filterMode === 'archived',
-        status: filterMode === 'running' ? 'running' : '',
+        status: filterMode === 'all' || filterMode === 'archived' ? '' : filterMode,
         projectDir: projectFilter,
         offset: 0,
         append: false,
@@ -467,7 +445,7 @@ export function App() {
       if (!document.hidden) {
         try {
           const curSid = selectedIdRef.current;
-          if (curSid && (isSelectedRunning || curSid.startsWith('run-'))) {
+          if (curSid) {
             const res = await mcpBridge.callTool<{
               found: boolean;
               meta_ts: string;
@@ -569,7 +547,7 @@ export function App() {
     (detail!.summary.session_id === selectedId || detail!.summary.active_run_id === selectedId);
 
   const handleSendFollowup = async () => {
-    if (!detailMatchesSelected || !detail || !prompt.trim() || sending) return;
+    if (isSelectedRunning || !detailMatchesSelected || !detail || !prompt.trim() || sending) return;
     const targetSid = detail.summary.session_id;
     setSending(true);
     const text = prompt.trim();
@@ -584,7 +562,7 @@ export function App() {
         reasoning_effort: selectedEffort !== 'auto' ? selectedEffort : undefined,
       });
       if (!res.started) {
-        setPrompt(text);
+        if (selectedIdRef.current === targetSid) setPrompt(text);
         draftsRef.current[targetSid] = text;
         showToast(res.error || 'Failed to send follow-up');
       } else {
@@ -592,7 +570,7 @@ export function App() {
         void loadSessions({ silent: true });
       }
     } catch (err) {
-      setPrompt(text);
+      if (selectedIdRef.current === targetSid) setPrompt(text);
       draftsRef.current[targetSid] = text;
       showToast(String(err));
     } finally {
@@ -658,7 +636,11 @@ export function App() {
       });
       if (!res.ok) showToast(res.error || 'Archive failed');
       await loadSessions();
-      if (selectedIdRef.current === sid) setDetail(null);
+      if (res.ok && selectedIdRef.current === sid) {
+        selectedIdRef.current = null;
+        setSelectedId(null);
+        setDetail(null);
+      }
     } catch (err) {
       showToast(String(err));
       void loadSessions();
@@ -675,7 +657,7 @@ export function App() {
       if (!res.ok) showToast(res.error || 'Delete failed');
       else if (res.warning) showToast(res.warning);
       await loadSessions();
-      if (selectedIdRef.current === sid) {
+      if (res.ok && selectedIdRef.current === sid) {
         selectedIdRef.current = null;
         setSelectedId(null);
         setDetail(null);
@@ -689,6 +671,7 @@ export function App() {
   const handleOpenDiff = async () => {
     if (!detailMatchesSelected || !detail) return;
     const sid = detail.summary.session_id;
+    setDiffData(null);
     setShowDiff(true);
     setDiffLoading(true);
     try {
@@ -714,15 +697,6 @@ export function App() {
       showToast(res.removed ? 'Worktree removed' : res.error || 'Failed');
       setShowDiff(false);
       void loadDetail(sid, true);
-    } catch (err) {
-      showToast(String(err));
-    }
-  };
-
-  const handleRefreshQuota = async () => {
-    try {
-      const q = await mcpBridge.callTool<QuotaPayload>('review_get_quota', { force_refresh: true });
-      setQuota(q);
     } catch (err) {
       showToast(String(err));
     }
@@ -777,12 +751,13 @@ export function App() {
   const handleAddProject = async () => {
     if (!newProjectPath.trim()) return;
     try {
-      const res = await mcpBridge.callTool<{ created: boolean; error?: string }>('review_create_project', {
+      const res = await mcpBridge.callTool<{ created: boolean; project_dir?:string; error?: string }>('review_create_project', {
         workspace_dir: newProjectPath.trim(),
       });
       if (!res.created) showToast(res.error || 'Failed');
       else {
         setShowNewProject(false);
+        setProjectFilter(res.project_dir || newProjectPath.trim());
         setNewProjectPath('');
         void loadSessions();
       }
@@ -820,8 +795,13 @@ export function App() {
     [copyText, handleOpenFile]
   );
 
-  const { p5h, p7d, tooltip: quotaTooltip } = extractQuotaInfo(quota);
-  const quotaThreshold = settings?.quota_guardrail_threshold_pct ?? 15;
+  const organize = (id = '') => void showOrganization(id, () => {
+    void loadSessions();
+    if (selectedIdRef.current) void loadDetail(selectedIdRef.current, true);
+  });
+  const projectOptions = new Map(projects.map(p => [p.project_dir, p.project_name]));
+  for (const s of sessions) if (s.project_dir) projectOptions.set(s.project_dir, s.project_name || s.project_dir);
+  if (projectFilter && !projectOptions.has(projectFilter)) projectOptions.set(projectFilter, projectFilter);
 
   return (
     <div class="app-shell">
@@ -861,34 +841,12 @@ export function App() {
           </nav>
 
           <div class="topbar-right">
-            <button
-              type="button"
-              class="quota-pill tabular"
-              onClick={handleRefreshQuota}
-              title={quotaTooltip || t(locale, 'refresh')}
-            >
-              {p5h === null && p7d === null ? (
-                <span class="muted">{t(locale, 'quotaEmpty')}</span>
-              ) : (
-                <>
-                  {p5h !== null && (
-                    <span class={p5h <= quotaThreshold ? 'q-low' : ''}>
-                      {t(locale, 'quota5h')} <strong>{p5h}%</strong>
-                    </span>
-                  )}
-                  {p7d !== null && (
-                    <span class={p7d <= quotaThreshold ? 'q-low' : ''}>
-                      {t(locale, 'quota7d')} <strong>{p7d}%</strong>
-                    </span>
-                  )}
-                </>
-              )}
-            </button>
+            <Quota initial={quota} ready={ready} running={hasAnyRunning} settings={settings} empty={t(locale, 'quotaEmpty')} />
             <button
               type="button"
               class="btn-primary btn-xs"
               onClick={() => {
-                if (!newWs && detail?.summary.project_dir) setNewWs(detail.summary.project_dir);
+                if (!newPrompt.trim()) setNewWs(projectFilter || preferred || detail?.summary.project_dir || newWs);
                 setShowNewSession(true);
               }}
             >
@@ -978,6 +936,20 @@ export function App() {
                 </button>
               </div>
 
+              <div class="filter-pills">
+                {(['delegated','local','failed'] as const).map((mode,i) =>
+                  <button class={filterMode === mode ? 'pill active' : 'pill'} onClick={()=>setFilterMode(mode)}>
+                    {['委派','本地','异常'][i]}
+                  </button>)}
+              </div>
+              <div class="proj-bar">
+                <select class="select-sm full" aria-label="会话排序" value={order} onChange={e=>setOrder(e.currentTarget.value)}>
+                  <option value="project">按项目</option>
+                  <option value="recent">最近更新</option>
+                  <option value="status">按状态</option>
+                </select>
+                <button class="btn-ghost btn-xs" onClick={()=>organize()}>会话整理</button>
+              </div>
               <div class="proj-bar">
                 <select
                   class="select-sm full"
@@ -986,12 +958,17 @@ export function App() {
                   onChange={(e) => setProjectFilter((e.target as HTMLSelectElement).value)}
                 >
                   <option value="">{t(locale, 'allProjects')}</option>
-                  {projects.map((p) => (
-                    <option key={p.project_dir} value={p.project_dir}>
-                      {p.project_name}
+                  {Array.from(projectOptions, ([dir, name]) => (
+                    <option key={dir} value={dir}>
+                      {name}
                     </option>
                   ))}
                 </select>
+                {(preferred || detail?.summary.project_dir) && <button class="btn-ghost btn-xs"
+                  title={preferred || detail?.summary.project_dir}
+                  onClick={()=>setProjectFilter(projectFilter ? '' : preferred || detail?.summary.project_dir || '')}>
+                  {projectFilter ? '清除' : '当前目录'}
+                </button>}
                 <button
                   type="button"
                   class="btn-icon"
@@ -1011,34 +988,8 @@ export function App() {
                   <span class="muted small">{t(locale, 'noSessionsHint')}</span>
                 </div>
               ) : (
-                sessions.map((s) => (
-                  <button
-                    key={s.session_id}
-                    type="button"
-                    class={`session-row ${selectedId === s.session_id ? 'selected' : ''}`}
-                    onClick={() => selectSession(s.session_id, true)}
-                  >
-                    <div class="sc-row1">
-                      <span class={`dot dot-${s.status}`} />
-                      <span class="sc-title truncate">{s.title}</span>
-                    </div>
-                    <div class="sc-row2">
-                      <span class="truncate">{s.project_name}</span>
-                      <span class="tabular">{fmtRelTime(s.updated_at, locale)}</span>
-                    </div>
-                    <div class="sc-row3">
-                      {s.isolation_mode && (
-                        <span class={`mode-tag mode-${s.isolation_mode}`}>{s.isolation_mode}</span>
-                      )}
-                      {s.changed_file_count > 0 && (
-                        <span class="meta-chip tabular">{s.changed_file_count} files</span>
-                      )}
-                      {s.total_tokens > 0 && (
-                        <span class="meta-chip mono tabular">{fmtTokens(s.total_tokens)}</span>
-                      )}
-                    </div>
-                  </button>
-                ))
+                <SessionList sessions={sessions} pinned={pinned} order={order} selectedId={selectedId}
+                  locale={locale} select={id=>selectSession(id,true)} />
               )}
 
               {hasMore && (
@@ -1096,6 +1047,9 @@ export function App() {
                         )}
                       </div>
                       <div class="dh-meta muted small">
+                        <span>{activity(detail.summary)}</span>
+                        <span>{fmtRelTime(detail.summary.updated_at,locale)}</span>
+                        {detail.summary.task_started_at && <span>开始于 {new Date(detail.summary.task_started_at).toLocaleString()}</span>}
                         <span class="mono truncate">{detail.summary.project_name}</span>
                         {detail.summary.git_branch && <span class="mono">@{detail.summary.git_branch}</span>}
                         {detail.summary.model && <span class="mono">{detail.summary.model}</span>}
@@ -1106,7 +1060,15 @@ export function App() {
                     </div>
 
                     <div class="dh-actions">
-                      {detail.summary.worktree_path && (
+                      <button class="btn-ghost btn-xs" disabled={!detailMatchesSelected} onClick={()=>{
+                        const next = new Set(pinned);
+                        const id = detail.summary.session_id;
+                        if (next.has(id)) next.delete(id); else next.add(id);
+                        setPinned(next);
+                        saveSet('pins',next);
+                      }}>{pinned.has(detail.summary.session_id) ? '取消置顶' : '置顶'}</button>
+                      <button class="btn-ghost btn-xs" disabled={!detailMatchesSelected} onClick={()=>organize(detail.summary.session_id)}>归属诊断</button>
+                      {(detail.summary.worktree_path || (detail.summary.is_delegated && detail.summary.isolation_mode === 'workspace-write')) && (
                         <button
                           type="button"
                           class="btn-ghost btn-xs"
@@ -1154,6 +1116,7 @@ export function App() {
                     </div>
                   </div>
 
+                  <ResultSummary detail={detail} copy={copyText} />
                   {/* Open Reading Turns Stream */}
                   <div class="turns-scroll" onClick={handleMarkdownClick}>
                     <div class="turns-inner">
@@ -1177,7 +1140,7 @@ export function App() {
                           onAttachContext={async (text) => {
                             const ok = await mcpBridge.attachToContext(
                               text,
-                              `Codex Review · ${detail.summary.title.slice(0, 28)}`
+                              `Codex Review · ${clipText(detail.summary.title, 28)}`
                             );
                             if (ok) showToast(t(locale, 'attachedToast'));
                           }}
@@ -1360,8 +1323,8 @@ export function App() {
                   onInput={(e) => setNewWs((e.target as HTMLInputElement).value)}
                 />
                 <datalist id="saved-projects">
-                  {projects.map((p) => (
-                    <option key={p.project_dir} value={p.project_dir}>{p.project_name}</option>
+                  {Array.from(projectOptions, ([dir, name]) => (
+                    <option key={dir} value={dir}>{name}</option>
                   ))}
                 </datalist>
               </label>

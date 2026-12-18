@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import ntpath
 import os
 import posixpath
+import re
 import queue
 import shutil
 import sqlite3
@@ -72,6 +74,17 @@ def read_codex_model_catalog(codex_home: Path | str | None = None) -> list[dict[
     return [model for _, model in available]
 
 
+def prompt_title(prompt: str) -> str:
+    """Extract one short subject locally without making a model request."""
+    for line in prompt.splitlines():
+        text = re.sub(r"^(?:#+\s*|(?:goal|task|目标|任务)\s*[:：]\s*)", "", line.strip(), flags=re.I)
+        text = re.sub(r"^(?:请你|请|麻烦你|麻烦|帮我|帮忙|仔细|详细|一下|先)+", "", text).strip()
+        text = re.split(r"[。！？；\n]|[，,](?=并|然后|要求|注意|不要|最后)", text, 1)[0].strip()
+        if text:
+            return text[:28 if re.search(r"[\u4e00-\u9fff]", text) else 60].rstrip(" ，,、：:")
+    return "Codex Task"
+
+
 def format_agy_title(raw_title: str) -> str:
     cleaned = " ".join((raw_title or "").strip().split())
     if not cleaned:
@@ -90,7 +103,10 @@ def _norm_win_path(path: Path | str) -> str:
 
 def _path_key(path: Path | str) -> str:
     if sys.platform == "win32":
-        return ntpath.normcase(ntpath.normpath(str(path).strip()))
+        value = ntpath.normpath(str(path).strip())
+        if value.startswith("\\\\?\\UNC\\"):
+            value = "\\\\" + value[8:]
+        return ntpath.normcase(value.removeprefix("\\\\?\\"))
     return posixpath.normpath(str(path))
 
 
@@ -177,7 +193,7 @@ class _AppServerSession:
                     "id": 1,
                     "method": "initialize",
                     "params": {
-                        "clientInfo": {"name": "codex-orbit", "version": "0.1.0"},
+                        "clientInfo": {"name": "codex-review", "version": "0.3.0"},
                         "capabilities": {"experimentalApi": True},
                     },
                 }
@@ -254,6 +270,9 @@ class _AppServerSession:
                 return msg
         self._broken_reason = f"Timed out waiting for codex app-server response id={target_id}"
         raise TimeoutError(self._broken_reason)
+
+    def renew_deadline(self) -> None:
+        self._deadline = time.monotonic() + self._timeout
 
     def call(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         if self._broken_reason is not None:
@@ -368,6 +387,7 @@ def _read_rollout_fallback_quota(codex_home: Path) -> dict[str, Any] | None:
                     continue
                 return {
                     "source": "rollout_cache",
+                    "sampled_at": rec.get("timestamp"),
                     "plan_type": rl.get("plan_type"),
                     "primary": primary,
                     "secondary": secondary,
@@ -382,10 +402,11 @@ def read_cached_codex_quota(
     data_dir: Path | str | None = None,
     max_age_seconds: float = 60.0,
     allow_stale: bool = False,
+    scope: str | None = None,
 ) -> tuple[dict[str, Any], bool] | None:
     """Load available quota from disk and report whether it is fresh."""
     try:
-        path = resolve_data_dir(data_dir) / "quota_cache.json"
+        path = resolve_data_dir(data_dir) / (f"quota/{scope}.json" if scope else "quota_cache.json")
         payload = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(payload, dict):
             return None
@@ -400,19 +421,23 @@ def read_cached_codex_quota(
         codex = data.get("codex") if isinstance(data, dict) else None
         if not isinstance(codex, dict) or codex.get("available") is not True:
             return None
+        # Pre-upgrade live caches have no verified account. Do not reuse them.
+        if not scope and codex.get("source") == "app_server" and codex.get("plan_type"):
+            return None
         is_fresh = (time.time() - fetched_at) <= max_age_seconds
     except (OSError, ValueError, OverflowError, RecursionError):
         return None
     return (data, is_fresh) if is_fresh or allow_stale else None
 
 
-def write_cached_codex_quota(data: dict[str, Any], *, data_dir: Path | str | None = None) -> None:
+def write_cached_codex_quota(data: dict[str, Any], *, data_dir: Path | str | None = None, scope: str | None = None) -> None:
     """Persist available quota without making disk writes a requirement for live queries."""
     codex = data.get("codex")
     if not isinstance(codex, dict) or codex.get("available") is not True:
         return
     try:
-        path = resolve_data_dir(data_dir) / "quota_cache.json"
+        path = resolve_data_dir(data_dir) / (f"quota/{scope}.json" if scope else "quota_cache.json")
+        path.parent.mkdir(parents=True, exist_ok=True)
         _atomic_write_json(path, {"fetched_at": time.time(), "data": data})
     except OSError:
         pass
@@ -430,18 +455,94 @@ def read_rollout_fallback_quota_status(codex_home: Path | str | None = None) -> 
     }
 
 
+def _quota_scope(profile: dict) -> str | None:
+    account = profile.get("account") or {}
+    if not profile.get("userId") or not account.get("planType"):
+        return None
+    parts = [profile["userId"], account["planType"], account.get("workspaceName")]
+    return hashlib.sha256(json.dumps(parts).encode()).hexdigest()[:32]
+
+
+class QuotaConnection:
+    """Reuse one stdio connection during active polling, releasing it between idle polls."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._session: _AppServerSession | None = None
+        self.scope: str | None = None
+        self._timer: threading.Timer | None = None
+
+    def _close_locked(self) -> None:
+        if self._timer:
+            self._timer.cancel()
+            self._timer = None
+        if self._session:
+            self._session.close()
+            self._session = None
+
+    def close(self) -> None:
+        with self._lock:
+            self._close_locked()
+
+    def _expire(self) -> None:
+        with self._lock:
+            if self._timer is threading.current_thread():
+                self._close_locked()
+
+    def read(self, binary: Path, home: Path | None, *, cache_dir=None, max_age=0) -> dict[str, Any]:
+        with self._lock:
+            if self._timer:
+                self._timer.cancel()
+            try:
+                if self._session is None:
+                    self._session = _AppServerSession(binary, timeout=8.0, codex_home=home).__enter__()
+                else:
+                    self._session.renew_deadline()
+                previous = self.scope
+                self.scope = None
+                if cache_dir is not None:
+                    profile = self._session.call("account/read", {"refreshToken": False})
+                    self.scope = _quota_scope(profile)
+                    if previous and previous != self.scope:
+                        self._close_locked()
+                        self._session = _AppServerSession(binary, timeout=8.0, codex_home=home).__enter__()
+                        profile = self._session.call("account/read", {"refreshToken": False})
+                        self.scope = _quota_scope(profile)
+                    if self.scope and max_age:
+                        cached = read_cached_codex_quota(data_dir=cache_dir, max_age_seconds=max_age, scope=self.scope)
+                        if cached:
+                            self._close_locked()
+                            return {"cached": cached[0]}
+                result = self._session.call("account/rateLimits/read", {})
+                if self.scope and (result.get("rateLimits") or {}).get("planType") != (
+                    profile.get("account") or {}
+                ).get("planType"):
+                    self.scope = None
+                    self._close_locked()
+                    return result
+                self._timer = threading.Timer(45, self._expire)
+                self._timer.daemon = True
+                self._timer.start()
+                return result
+            except Exception:
+                self._close_locked()
+                raise
+
+
 def query_codex_quota(
     *,
     codex_bin: Path | str | None = None,
     codex_home: Path | str | None = None,
     data_dir: Path | str | None = None,
+    connection: QuotaConnection | None = None,
     use_cache: bool = False,
     max_age_seconds: float = 60.0,
 ) -> dict[str, Any]:
     """Query live Codex rate limits with an optional disk cache and rollout fallback."""
+    reader = None
     if use_cache and data_dir is not None:
         cached = read_cached_codex_quota(data_dir=data_dir, max_age_seconds=max_age_seconds)
-        if cached is not None:
+        if cached is not None and (codex_home is not None or not cached[0]["codex"].get("source")):
             return cached[0]
 
     default_home = default_codex_home()
@@ -449,9 +550,19 @@ def query_codex_quota(
 
     try:
         binary = locate_codex_binary(codex_bin)
-        raw = _call_app_server_rpc(
-            binary, "account/rateLimits/read", {}, timeout=8.0, codex_home=home if home != default_home else None
-        )
+        rpc_home = home if home != default_home else None
+        scoped = connection is not None or (data_dir is not None and home == default_home)
+        if scoped:
+            reader = connection or QuotaConnection()
+            try:
+                raw = reader.read(binary, rpc_home, cache_dir=data_dir, max_age=max_age_seconds if use_cache else 0)
+                if "cached" in raw:
+                    return raw["cached"]
+            finally:
+                if not connection:
+                    reader.close()
+        else:
+            raw = _call_app_server_rpc(binary, "account/rateLimits/read", {}, timeout=8.0, codex_home=rpc_home)
         rl = raw.get("rateLimits") if isinstance(raw.get("rateLimits"), dict) else {}
         buckets: dict[str, Any] = {}
         by_id = raw.get("rateLimitsByLimitId")
@@ -473,6 +584,7 @@ def query_codex_quota(
             "codex": {
                 "available": True,
                 "source": "app_server",
+                "sampled_at": datetime.now(timezone.utc).isoformat(),
                 "plan_type": rl.get("planType"),
                 "primary": _format_window(rl.get("primary")),
                 "secondary": _format_window(rl.get("secondary")),
@@ -484,10 +596,20 @@ def query_codex_quota(
     except (CodexBinaryNotFoundError, OSError, TimeoutError, RuntimeError) as exc:
         err_msg = str(exc)
     else:
-        if data_dir is not None:
-            write_cached_codex_quota(data, data_dir=data_dir)
+        if data_dir is not None and (not scoped or (reader and reader.scope)):
+            write_cached_codex_quota(data, data_dir=data_dir, scope=reader.scope if reader else None)
         return data
 
+    if data_dir is not None and home == default_home:
+        # Historical rollouts cannot prove account ownership.
+        scope = reader.scope if reader else None
+        prior = read_cached_codex_quota(data_dir=data_dir, scope=scope, allow_stale=True) if scope else None
+        if prior:
+            old = prior[0]
+            old["codex"].update(source="account_cache", warning=err_msg)
+            return old
+        return {"codex": {"available": False, "error": err_msg, "clear_previous": True},
+                "antigravity": dict(_ANTIGRAVITY_QUOTA)}
     fallback = read_rollout_fallback_quota_status(home)
     if fallback is not None:
         fallback["codex"]["warning"] = err_msg
@@ -544,7 +666,7 @@ def set_codex_thread_name(
         except (CodexBinaryNotFoundError, OSError, TimeoutError, RuntimeError) as exc:
             rpc_error = str(exc)
 
-    if not rpc_ok:
+    if not rpc_ok and sync_sqlite:
         # Safe fallback: append to session_index.jsonl and optionally update threads.name if SQLite sync is enabled.
         _upsert_session_index_title(home, session_id, title)
         db_path = home / "state_5.sqlite"
@@ -641,6 +763,7 @@ def _ensure_sqlite_project(
     allow_create: bool,
     preferred_id: str | None = None,
     promote_source: bool = True,
+    source_only: bool = False,
 ) -> tuple[str | None, bool, str | None]:
     """Find or create a project in `state_5.sqlite`. Returns `(project_id, created, warning)`."""
     if not db_path.is_file():
@@ -691,7 +814,7 @@ def _ensure_sqlite_project(
 
         if matched_pid and session_id:
             thread_cols = {r[1] for r in cur.execute('PRAGMA table_info("threads")')}
-            if {"id", "project_id"}.issubset(thread_cols):
+            if not source_only and {"id", "project_id"}.issubset(thread_cols):
                 cur.execute(
                     "UPDATE threads SET project_id = ? WHERE id = ?",
                     (matched_pid, session_id),
@@ -856,53 +979,6 @@ def _ensure_global_state_sqlite_project(
         return None, False, f".codex-global-state.sqlite sync degraded: {exc}"
 
 
-def _ensure_thread_section_via_rpc(
-    codex_bin: Path,
-    section_name: str,
-    session_id: str | None,
-    *,
-    allow_create: bool,
-    rpc_call: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
-) -> tuple[str | None, bool, str | None]:
-    """Ensure a Codex Desktop sidebar section (`threadSection`) exists and move `session_id` into it."""
-    target_low = section_name.strip().lower()
-    if not target_low:
-        return None, False, None
-    invoke = rpc_call or (lambda method, params: _call_app_server_rpc(codex_bin, method, params, timeout=8.0))
-    try:
-        listed = invoke("threadSection/list", {})
-        raw_sections = listed.get("data") or listed.get("sections") or []
-        matched_sid: str | None = None
-        if isinstance(raw_sections, list):
-            for entry in raw_sections:
-                if not isinstance(entry, dict):
-                    continue
-                nm = entry.get("name")
-                if isinstance(nm, str) and nm.strip().lower() == target_low:
-                    matched_sid = str(entry.get("id") or "")
-                    break
-
-        created = False
-        if not matched_sid and allow_create:
-            created_res = invoke("threadSection/create", {"name": section_name})
-            sec_obj = created_res.get("section") if isinstance(created_res.get("section"), dict) else created_res
-            sid_val = sec_obj.get("id") if isinstance(sec_obj, dict) else None
-            if isinstance(sid_val, str) and sid_val:
-                matched_sid = sid_val
-                created = True
-
-        move_warn: str | None = None
-        if matched_sid and session_id:
-            try:
-                invoke("thread/section/move", {"threadId": session_id, "sectionId": matched_sid})
-            except (OSError, TimeoutError, RuntimeError) as exc:
-                move_warn = f"thread/section/move degraded: {exc}"
-
-        return matched_sid, created, move_warn
-    except (OSError, TimeoutError, RuntimeError) as exc:
-        return None, False, f"threadSection RPC degraded: {exc}"
-
-
 def _ensure_global_state_project(
     gs_path: Path,
     norm_path: str,
@@ -1004,22 +1080,30 @@ def _ensure_project_via_rpc(
     norm_key = _path_key(norm_path)
     invoke = rpc_call or (lambda method, params: _call_app_server_rpc(codex_bin, method, params, timeout=8.0))
     try:
-        listed = invoke("project/list", {})
-        raw_projects = listed.get("data") or listed.get("projects") or []
-        matched_pid: str | None = None
-        if isinstance(raw_projects, list):
-            for entry in raw_projects:
-                if not isinstance(entry, dict):
+        ids: set[str] = set()
+        cursor = None
+        seen = set()
+        while True:
+            listed = invoke("project/list", {"cursor": cursor} if cursor else {})
+            projects = listed.get("data", listed.get("projects"))
+            if not isinstance(projects, list):
+                raise RuntimeError("Unexpected project/list response")
+            for entry in projects:
+                if not isinstance(entry, dict) or not entry.get("id"):
                     continue
-                roots = entry.get("roots") or []
-                if isinstance(roots, list):
-                    for rt in roots:
-                        rpath = rt.get("path") if isinstance(rt, dict) else rt
-                        if isinstance(rpath, str) and _path_key(rpath) == norm_key:
-                            matched_pid = str(entry.get("id") or "")
-                            break
-                if matched_pid:
-                    break
+                for root in entry.get("roots") or []:
+                    path = root.get("path") if isinstance(root, dict) else root
+                    if isinstance(path, str) and _path_key(path) == norm_key:
+                        ids.add(entry["id"])
+            cursor = listed.get("nextCursor")
+            if not cursor:
+                break
+            if cursor in seen:
+                raise RuntimeError("Repeated project cursor")
+            seen.add(cursor)
+        if len(ids) > 1:
+            return None, False, False, "Multiple projects match this folder. Select a project manually."
+        matched_pid = next(iter(ids), None)
 
         created = False
         if not matched_pid and allow_create:
@@ -1043,7 +1127,13 @@ def _ensure_project_via_rpc(
         if matched_pid and session_id:
             try:
                 invoke("thread/metadata/update", {"threadId": session_id, "projectId": matched_pid})
-                bound = True
+                current = invoke("thread/read", {"threadId": session_id, "includeTurns": False}).get("thread")
+                bound = (isinstance(current, dict) and current.get("id") == session_id
+                         and current.get("projectId") == matched_pid)
+                if not bound:
+                    bind_warn = "Project binding could not be verified."
+                elif current.get("source") == "exec":
+                    bind_warn = "CLI conversation may be hidden from the interactive thread list."
             except (OSError, TimeoutError, RuntimeError) as exc:
                 bound = False
                 bind_warn = f"thread/metadata/update degraded: {exc}"
@@ -1068,7 +1158,7 @@ def ensure_codex_project_and_bind(
     """Ensure `workspace_dir` exists as a Codex Desktop project and bind `session_id` to it.
 
     Batches official `codex app-server` RPCs (`thread/name/set`, `project/list`, `project/create`,
-    `thread/metadata/update`, `threadSection/*`) inside a single short-lived app-server session.
+    `thread/metadata/update`) inside a single short-lived app-server session.
     Direct SQLite / `.codex-global-state.*` / rollout header writes only run when `sync_sqlite=True`.
     """
     home = codex_home or default_codex_home()
@@ -1081,8 +1171,6 @@ def ensure_codex_project_and_bind(
     rpc_pid: str | None = None
     rpc_created = False
     rpc_bound = False
-    section_id: str | None = None
-    section_created = False
     title_sync: dict[str, Any] | None = None
     if should_use_rpc:
         try:
@@ -1110,16 +1198,6 @@ def ensure_codex_project_and_bind(
                     )
                     if rpc_warn:
                         warnings.append(rpc_warn)
-                if session.broken_reason is None:
-                    section_id, section_created, sec_warn = _ensure_thread_section_via_rpc(
-                        binary,
-                        project_name,
-                        session_id,
-                        allow_create=allow_create,
-                        rpc_call=session.call,
-                    )
-                    if sec_warn:
-                        warnings.append(sec_warn)
                 if session.broken_reason is not None and not warnings:
                     warnings.append(f"app-server session degraded: {session.broken_reason}")
         except CodexBinaryNotFoundError as exc:
@@ -1162,6 +1240,29 @@ def ensure_codex_project_and_bind(
     gs_warn: str | None = None
     desktop_running = _is_codex_desktop_running()
 
+    # A verified binding needs no legacy project writes. Only hidden CLI sessions
+    # may need source promotion in compatibility mode, after the writer exits.
+    compatibility = sync_sqlite
+    hidden = any(w.startswith("CLI conversation") for w in warnings)
+    ambiguous = any(w.startswith("Multiple projects") for w in warnings)
+    sync_sqlite = compatibility and not ambiguous and not rpc_bound
+    promote_only = compatibility and rpc_bound and hidden and promote_source
+    if promote_only:
+        _, _, sq_warn = _ensure_sqlite_project(
+            home / "state_5.sqlite", norm_path, project_name, session_id,
+            allow_create=False, preferred_id=rpc_pid, promote_source=True, source_only=True,
+        )
+        if sq_warn:
+            warnings.append(sq_warn)
+        else:
+            try:
+                with sqlite3.connect((home / "state_5.sqlite").resolve().as_uri() + "?mode=ro", uri=True) as db:
+                    row = db.execute("SELECT source FROM threads WHERE id=?", (session_id,)).fetchone()
+                db.close()
+                if row == ("vscode",):
+                    warnings = [w for w in warnings if not w.startswith("CLI conversation")]
+            except sqlite3.Error:
+                pass
     if sync_sqlite:
         sq_pid, sq_created, sq_warn = _ensure_sqlite_project(
             home / "state_5.sqlite",
@@ -1214,12 +1315,12 @@ def ensure_codex_project_and_bind(
         "workspace_dir": norm_path,
         "project_name": project_name,
         "project_id": project_id,
-        "section_id": section_id,
-        "section_created": section_created,
         "created": created,
         "bound": bool((rpc_bound or (sync_sqlite and local_bound)) and session_id),
         "via_rpc": bool(rpc_pid),
-        "sqlite_synced": bool(sync_sqlite),
+        "rpc_verified": rpc_bound,
+        "sync_mode": "compatibility" if compatibility else "standard",
+        "sqlite_synced": bool(sync_sqlite or promote_only),
         "codex_desktop_running": desktop_running,
     }
     if title_sync is not None:

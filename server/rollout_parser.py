@@ -208,6 +208,7 @@ class _TurnAccumulator:
     fallback_message_order: list[str] = field(default_factory=list)
     fallback_reasoning_by_id: dict[str, str] = field(default_factory=dict)
     fallback_reasoning_order: list[str] = field(default_factory=list)
+    pending_inputs: set[str] = field(default_factory=set)
     fallback_prompt: str = ""
     has_structured_items: bool = False
     dirty: bool = True
@@ -724,6 +725,11 @@ class RolloutParseState:
 
         if ptype in ("custom_tool_call", "function_call"):
             name = pl.get("name")
+            if name in ("request_user_input", "request_user_input_async", "ask_user"):
+                if pl.get("call_id"):
+                    turn.pending_inputs.add(str(pl["call_id"]))
+                    turn.dirty = True
+                return
             if name not in _EXEC_TOOL_NAMES:
                 return
             call_id = str(pl.get("call_id") or pl.get("id") or f"cmd:{len(turn.fallback_command_order)}")
@@ -741,6 +747,10 @@ class RolloutParseState:
 
         if ptype in ("custom_tool_call_output", "function_call_output"):
             call_id = pl.get("call_id")
+            if isinstance(call_id, str) and call_id in turn.pending_inputs:
+                turn.pending_inputs.remove(call_id)
+                turn.dirty = True
+                return
             if not isinstance(call_id, str) or call_id not in turn.fallback_commands_by_id:
                 return
             raw_out = _extract_content_text(pl.get("output"))
@@ -845,6 +855,16 @@ class RolloutParseState:
         updated_at = self.last_event_at or _mtime_ns_to_iso(self.file_mtime_ns)
         inferred_delegated = title.lower().startswith("agy:")
 
+        activity = None
+        if turns:
+            current = self.turns_by_id.get(turns[-1].turn_id)
+            if current and current.status == "running":
+                if current.pending_inputs:
+                    activity = "waiting"
+                elif any(cmd.status in ("running", "in_progress") for cmd in turns[-1].commands):
+                    activity = "command"
+                else:
+                    activity = "running"
         return SessionSummary(
             session_id=self.session_id,
             title=title,
@@ -853,6 +873,9 @@ class RolloutParseState:
             git_branch=self.git_branch,
             model=self.model or (turns[-1].model if turns else None),
             reasoning_effort=latest_effort or self.reasoning_effort,
+            activity=activity,
+            indexed_title=bool(indexed_title),
+            task_started_at=turns[-1].started_at if turns else None,
             originator=self.originator,
             status=status,
             round_count=len(turns),

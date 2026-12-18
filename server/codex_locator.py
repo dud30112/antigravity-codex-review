@@ -41,6 +41,7 @@ def _discover_windows_appx_codex() -> list[Path]:
                 "-NoProfile",
                 "-NonInteractive",
                 "-Command",
+                "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
                 "(Get-AppxPackage -Name 'OpenAI.Codex*' -ErrorAction SilentlyContinue).InstallLocation",
             ],
             capture_output=True,
@@ -126,7 +127,7 @@ def locate_codex_binary(explicit: str | Path | None = None) -> Path:
 
     Resolution order:
     1. Explicit `explicit` argument
-    2. `CODEX_ORBIT_CODEX_BIN` environment variable
+    2. `CODEX_REVIEW_CODEX_BIN` environment variable
     3. `PATH` lookup (`codex` / `codex.exe` / `codex.cmd`)
     4. Windows Store `OpenAI.Codex*\\app\\resources\\codex.exe`
     5. Local app bundles, package manager paths, and editor extensions
@@ -169,7 +170,7 @@ def locate_codex_binary(explicit: str | Path | None = None) -> Path:
     raise CodexBinaryNotFoundError(
         "Unable to locate local Codex CLI executable. Checked: "
         + ", ".join(checked)
-        + ". Install Codex CLI (`npm i -g @openai/codex`) or set CODEX_ORBIT_CODEX_BIN."
+        + ". Install Codex CLI (`npm i -g @openai/codex`) or set CODEX_REVIEW_CODEX_BIN."
     )
 
 

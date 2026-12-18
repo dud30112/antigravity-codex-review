@@ -1,1 +1,1 @@
-"""Codex Orbit MCP Server package."""
+"""Codex Review MCP Server package."""

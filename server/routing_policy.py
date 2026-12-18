@@ -40,7 +40,7 @@ ROUTING_MODE_LABELS: dict[RoutingMode, str] = {
 
 
 @dataclass(frozen=True)
-class OrbitSettings:
+class ReviewSettings:
     routing_mode: RoutingMode = DEFAULT_ROUTING_MODE
     ui_locale: UiLocale = DEFAULT_UI_LOCALE
     default_model: str = MODEL_SOL
@@ -48,6 +48,10 @@ class OrbitSettings:
     quota_guardrail_enabled: bool = True
     quota_guardrail_threshold_pct: int = DEFAULT_QUOTA_GUARDRAIL_THRESHOLD_PCT
     reasoning_effort: ReasoningEffortSetting = DEFAULT_REASONING_EFFORT
+    quota_warn_5h: int = 20
+    quota_warn_7d: int = 15
+    weekly_guardrail: bool = False
+    desktop_sync_enabled: bool = True
     sync_codex_desktop_sqlite: bool = True
 
     def to_dict(self) -> dict[str, object]:
@@ -149,11 +153,11 @@ def _parse_settings(
     raw: dict[str, object],
     *,
     extra_efforts: Iterable[str] | None = None,
-) -> OrbitSettings:
+) -> ReviewSettings:
     mode = raw.get("routing_mode")
     enabled = raw.get("quota_guardrail_enabled")
     sync_sqlite = raw.get("sync_codex_desktop_sqlite")
-    return OrbitSettings(
+    return ReviewSettings(
         routing_mode=cast(RoutingMode, mode) if mode in VALID_ROUTING_MODES else DEFAULT_ROUTING_MODE,
         ui_locale=_normalize_ui_locale(raw.get("ui_locale")) or DEFAULT_UI_LOCALE,
         default_model=_normalize_model(raw.get("default_model"), MODEL_SOL),
@@ -164,6 +168,10 @@ def _parse_settings(
             raw.get("reasoning_effort"),
             extra_efforts=extra_efforts,
         ) or DEFAULT_REASONING_EFFORT,
+        quota_warn_5h=_normalize_quota_threshold(raw.get("quota_warn_5h", 20)),
+        quota_warn_7d=_normalize_quota_threshold(raw.get("quota_warn_7d", 15)),
+        weekly_guardrail=raw.get("weekly_guardrail") is True,
+        desktop_sync_enabled=raw.get("desktop_sync_enabled") is not False,
         sync_codex_desktop_sqlite=sync_sqlite if isinstance(sync_sqlite, bool) else True,
     )
 
@@ -172,7 +180,7 @@ def load_settings(
     data_dir: Path | str | None = None,
     *,
     extra_efforts: Iterable[str] | None = None,
-) -> OrbitSettings:
+) -> ReviewSettings:
     return _parse_settings(_read_settings(_settings_path(data_dir)), extra_efforts=extra_efforts)
 
 
@@ -193,9 +201,13 @@ def save_settings(
     quota_guardrail_enabled: bool | None = None,
     quota_guardrail_threshold_pct: int | None = None,
     reasoning_effort: str | None | _Unset = _UNSET,
+    quota_warn_5h: int | None = None,
+    quota_warn_7d: int | None = None,
+    weekly_guardrail: bool | None = None,
+    desktop_sync_enabled: bool | None = None,
     sync_codex_desktop_sqlite: bool | None = None,
     extra_efforts: Iterable[str] | None = None,
-) -> OrbitSettings:
+) -> ReviewSettings:
     """Persist supplied fields atomically. Blank or None resets model and effort settings."""
     path = _settings_path(data_dir)
     raw = _read_settings(path)
@@ -233,6 +245,19 @@ def save_settings(
         if not isinstance(quota_guardrail_threshold_pct, int) or isinstance(quota_guardrail_threshold_pct, bool):
             raise ValueError("quota_guardrail_threshold_pct must be an integer.")
         raw["quota_guardrail_threshold_pct"] = quota_guardrail_threshold_pct
+    for field, value in (("quota_warn_5h", quota_warn_5h), ("quota_warn_7d", quota_warn_7d)):
+        if value is not None:
+            if type(value) is not int or not 5 <= value <= 50:
+                raise ValueError(f"{field} must be between 5 and 50.")
+            raw[field] = value
+    if weekly_guardrail is not None:
+        if not isinstance(weekly_guardrail, bool):
+            raise ValueError("weekly_guardrail must be a boolean.")
+        raw["weekly_guardrail"] = weekly_guardrail
+    if desktop_sync_enabled is not None:
+        if not isinstance(desktop_sync_enabled, bool):
+            raise ValueError("desktop_sync_enabled must be a boolean.")
+        raw["desktop_sync_enabled"] = desktop_sync_enabled
     if sync_codex_desktop_sqlite is not None:
         if not isinstance(sync_codex_desktop_sqlite, bool):
             raise ValueError("sync_codex_desktop_sqlite must be a boolean.")
@@ -276,6 +301,8 @@ def resolve_route(
     isolation_mode: str = "workspace-write",
     default_model: str | None = None,
     escalation_model: str | None = None,
+    weekly_remaining: float | None = None,
+    weekly_threshold: int = 15,
     quota_remaining_5h: float | None = None,
     quota_guardrail_enabled: bool = True,
     quota_guardrail_threshold_pct: int = DEFAULT_QUOTA_GUARDRAIL_THRESHOLD_PCT,
@@ -303,6 +330,9 @@ def resolve_route(
         if quota_guardrail_enabled and quota_remaining_5h is not None and quota_remaining_5h < threshold
         else None
     )
+
+    if not low_quota and weekly_remaining is not None and weekly_remaining < weekly_threshold:
+        low_quota = f"Only {weekly_remaining:g}% of the 7-day quota remains (threshold {weekly_threshold}%)."
 
     if routing_mode == "silent_low_cost":
         if task_tier == "light":

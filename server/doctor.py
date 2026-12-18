@@ -1,4 +1,4 @@
-"""Read-only diagnostics for the Codex Orbit runtime and installation."""
+"""Read-only diagnostics for the Codex Review runtime and installation."""
 
 from __future__ import annotations
 
@@ -143,7 +143,7 @@ def run_doctor(
     if not has_ui_bundle and (install / "mcp_config.json").is_file():
         try:
             mcp_cfg = json.loads((install / "mcp_config.json").read_text(encoding="utf-8"))
-            env_cfg = mcp_cfg.get("mcpServers", {}).get("codex_review", {}).get("env", {})
+            env_cfg = mcp_cfg.get("mcpServers", {}).get("cr", mcp_cfg.get("mcpServers", {}).get("codex_review", {})).get("env", {})
             raw_html = env_cfg.get("CODEX_REVIEW_APP_HTML") if isinstance(env_cfg, dict) else None
             if isinstance(raw_html, str) and raw_html.strip():
                 resolved_html = raw_html.replace("${PLUGIN_ROOT}", str(install))
