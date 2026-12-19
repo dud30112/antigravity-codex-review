@@ -43,7 +43,7 @@ def test_mcp_app_metadata_and_zero_token_visibility(tmp_path: Path, monkeypatch)
         html_path=fake_html,
         data_dir=tmp_path / "plugin-data",
     )
-    assert server.version == "0.3.3"
+    assert server.version == "0.3.4"
 
     async def _verify() -> None:
         tools = await server.list_tools()
@@ -1217,3 +1217,40 @@ def test_manual_quota_during_warm_cache_read_requires_one_live_query(tmp_path, m
         assert calls == [True, False]
 
     asyncio.run(verify())
+
+
+def test_desktop_paging_sync_and_stale_followup(tmp_path, followup_session, monkeypatch):
+    sessions, sid = followup_session
+    path = sessions / FIXTURE_PATH.name
+    server = create_server(sessions_dir=sessions, data_dir=tmp_path / "data", warmup=False)
+    monkeypatch.setattr("server.main.subprocess.Popen", lambda *a, **k: pytest.fail("stale launch"))
+
+    def append(n):
+        with path.open("a", encoding="utf8") as out:
+            for event in ("task_started", "compacted", "task_complete"):
+                out.write(json.dumps({"type": "compacted" if event == "compacted" else "event_msg",
+                                      "payload": {"type": event, "turn_id": f"more-{n}"}}) + "\n")
+
+    async def check():
+        async def call(tool, **kw):
+            return (await server.call_tool("review_" + tool, dict(session_id=sid, **kw))).structured_content
+
+        for n in range(25):
+            append(n)
+        data = await call("get_session_detail", turn_limit=12)
+        latest = data["detail"]
+        assert latest["summary"]["round_count"] == 26
+        assert latest["turns"][-1]["compacted"]
+        previous = await call("get_session_detail", turn_limit=12, before_round=15)
+        first = await call("get_session_detail", turn_limit=12, before_round=3)
+        turns = first["detail"]["turns"] + previous["detail"]["turns"] + latest["turns"]
+        assert [t["round_index"] for t in turns] == list(range(1, 27))
+        append(26)
+        result = await call("send_followup", prompt="Continue", expected_revision=data["meta_ts"])
+        assert result["busy"] and not result["started"]
+        delta = await call("poll_session_delta", after_cursor=latest["cursor"],
+                           after_meta_ts=data["meta_ts"], turn_limit=12)
+        assert delta["delta"]["summary"]["round_count"] == 27
+        assert len(delta["delta"]["updated_turns"]) <= 12
+
+    asyncio.run(check())

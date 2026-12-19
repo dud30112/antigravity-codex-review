@@ -713,6 +713,13 @@ def _execute_delegation(
             "command": cmd,
         }
 
+    snapshot = os.environ.pop("CODEX_REVIEW_SNAPSHOT", "")
+    if reserved_round and args.session_id and snapshot:
+        from server.session_store import SessionStore
+        if not SessionStore().matches_snapshot(args.session_id, snapshot):
+            tmp_dir.rmdir()
+            return 1, {"status": "failed", "error": "Codex 会话已在其他窗口更新，请检查后重发。"}
+
     if reserved_round is not None:
         record = store.update_round(
             run_id,

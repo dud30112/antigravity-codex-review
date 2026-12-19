@@ -1,8 +1,15 @@
-# Codex Review 0.3.3
+# Codex Review 0.3.4
 
 [简体中文使用与维护说明](./README.zh-CN.md)
 
 Review code, math and documents in Antigravity, delegate implementation tasks and manage local Codex sessions from the same Preact panel.
+
+## Changes in 0.3.4
+
+- Prefer the matching Desktop SQLite rollout for lists, details and follow-ups. Fall back to the newest active file and reset the timeline on file changes.
+- Read the latest 12 turns and load earlier pages on demand. Expand diagnostics for the source, file count, path and last sync. Context compaction events are labeled.
+- While visible, the panel polls the selected session every 1.3–5 seconds and the list every 5–15 seconds. Switching back triggers a refresh.
+- Follow-ups resume the same thread. Review serializes reservations and checks for changes before launch. Desktop does not share the reservation lock. Check the latest messages before retrying a conflict.
 
 ## Changes in 0.3.3
 

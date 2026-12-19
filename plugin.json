@@ -2,7 +2,7 @@
   "name": "antigravity-codex-review",
   "displayName": "Codex Review",
   "description": "Lightweight, fast Google Antigravity native MCP App plugin for local OpenAI Codex code & document/math review, task delegation, and real-time monitoring.",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "Open Codex Review to monitor local Codex sessions",

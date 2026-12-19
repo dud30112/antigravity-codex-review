@@ -193,7 +193,7 @@ class _AppServerSession:
                     "id": 1,
                     "method": "initialize",
                     "params": {
-                        "clientInfo": {"name": "codex-review", "version": "0.3.3"},
+                        "clientInfo": {"name": "codex-review", "version": "0.3.4"},
                         "capabilities": {"experimentalApi": True},
                     },
                 }

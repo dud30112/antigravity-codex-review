@@ -90,6 +90,7 @@ class DelegationSessionRecord(BaseModel):
 
 
 class TurnDetail(BaseModel):
+    compacted: bool = False
     round_index: int
     turn_id: str
     status: TurnStatus = "completed"
@@ -146,6 +147,9 @@ class SessionSummary(BaseModel):
 
 
 class SessionDetail(BaseModel):
+    rollout_path: str | None = None
+    path_source: str = "delegation"
+    candidate_count: int = 0
     summary: SessionSummary
     turns: list[TurnDetail] = Field(default_factory=list)
     cursor: int = 0
@@ -157,6 +161,9 @@ class SessionDetail(BaseModel):
 
 
 class SessionDelta(BaseModel):
+    rollout_path: str | None = None
+    path_source: str = "delegation"
+    candidate_count: int = 0
     session_id: str
     changed: bool
     reset: bool = False

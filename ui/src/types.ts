@@ -34,6 +34,7 @@ export interface TokenUsageSummary {
 }
 
 export interface TurnDetail {
+  compacted?: boolean;
   round_index: number;
   turn_id: string;
   status: SessionStatus;
@@ -87,7 +88,13 @@ export interface SessionSummary {
   archived: boolean;
 }
 
-export interface SessionDetail {
+interface RolloutInfo {
+  rollout_path?: string | null;
+  path_source?: 'sqlite' | 'stale_index' | 'scan' | 'delegation';
+  candidate_count?: number;
+}
+
+export interface SessionDetail extends RolloutInfo {
   summary: SessionSummary;
   turns: TurnDetail[];
   cursor: number;
@@ -98,7 +105,7 @@ export interface SessionDetail {
   all_changed_files: FileChangeRecord[];
 }
 
-export interface SessionDelta {
+export interface SessionDelta extends RolloutInfo {
   session_id: string;
   changed: boolean;
   reset: boolean;

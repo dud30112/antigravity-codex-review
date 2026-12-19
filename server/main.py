@@ -9,13 +9,14 @@ from concurrent.futures import Future
 import html as html_lib
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import uuid
-from contextlib import suppress
+from contextlib import closing, suppress
 from pathlib import Path
 from typing import Any
 
@@ -211,7 +212,7 @@ def create_server(
     )
     mcp = MCPServer(
         name="Codex Review",
-        version="0.3.3",
+        version="0.3.4",
     )
     quota_cache: dict[str, Any] = {"ts": 0.0, "data": None}
     quota_refresh_lock = threading.Lock()
@@ -576,8 +577,11 @@ def create_server(
         meta=APP_ONLY_META,
         structured_output=False,
     )
-    def review_get_session_detail(session_id: str) -> types.CallToolResult:
+    def review_get_session_detail(session_id: str, turn_limit: int = 0, before_round: int = 0) -> types.CallToolResult:
         detail, meta_ts = store.get_session_detail(session_id)
+        if detail and turn_limit > 0:
+            end = min(len(detail.turns), before_round - 1) if before_round > 0 else len(detail.turns)
+            detail = detail.model_copy(update={"turns": detail.turns[max(0, end - turn_limit):end]})
         payload = {
             "found": detail is not None,
             "meta_ts": meta_ts,
@@ -599,12 +603,17 @@ def create_server(
         session_id: str,
         after_cursor: int = 0,
         after_meta_ts: str = "",
+        turn_limit: int = 0,
     ) -> types.CallToolResult:
         delta, meta_ts = store.poll_session_delta(
             session_id,
             after_cursor=max(0, after_cursor),
             after_meta_ts=after_meta_ts,
         )
+        if delta and delta.changed:
+            _invalidate_list_cache()
+            if delta.reset and turn_limit > 0:
+                delta = delta.model_copy(update={"updated_turns": delta.updated_turns[-turn_limit:]})
         payload = {
             "found": delta is not None,
             "meta_ts": meta_ts,
@@ -646,6 +655,7 @@ def create_server(
         title: str,
         web_search: bool,
         session_id: str | None = None,
+        snapshot: str = "",
         model: str | None = None,
         reasoning_effort: str | None = None,
     ) -> types.CallToolResult:
@@ -754,6 +764,8 @@ def create_server(
             if codex_home_dir.resolve(strict=False) != default_codex_home().resolve(strict=False):
                 popen_kwargs["env"] = {**os.environ, "CODEX_HOME": str(codex_home_dir)}
 
+            if snapshot:
+                popen_kwargs.setdefault("env", dict(os.environ))["CODEX_REVIEW_SNAPSHOT"] = snapshot
             stderr_fh = stderr_log_path.open("w", encoding="utf-8", errors="replace")
             try:
                 process = subprocess.Popen(
@@ -842,6 +854,7 @@ def create_server(
     def review_send_followup(
         session_id: str,
         prompt: str,
+        expected_revision: str = "",
         web_search: bool = False,
         model: str | None = None,
         reasoning_effort: str | None = None,
@@ -853,8 +866,16 @@ def create_server(
         if not prompt:
             return launch_error("Prompt is required.")
 
-        with followup_lock:
-            detail, _ = store.get_session_detail(session_id)
+        # Serialize the check + reservation across Review server processes.
+        resolved_data_dir.mkdir(parents=True, exist_ok=True)
+        with followup_lock, closing(sqlite3.connect(resolved_data_dir / "followup.sqlite", timeout=.5)) as guard:
+            try:
+                guard.execute("BEGIN IMMEDIATE")
+            except sqlite3.OperationalError:
+                return launch_error("Review is reserving a follow-up. Please retry.", busy=True)
+            detail, revision = store.get_session_detail(session_id)
+            if expected_revision and expected_revision != revision:
+                return launch_error("会话已更新，请核对最新内容后重新发送。", busy=True)
             if detail is None or detail.summary.session_id != session_id:
                 return launch_error("Session not found.")
             if detail.summary.archived:
@@ -888,6 +909,8 @@ def create_server(
                 prompt=prompt,
                 isolation_mode=isolation_mode,
                 title=detail.summary.title,
+                snapshot=json.dumps([detail.rollout_path, detail.file_mtime_ns, detail.file_size])
+                if detail.rollout_path else "",
                 web_search=web_search,
                 session_id=session_id,
                 model=model,

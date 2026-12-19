@@ -60,3 +60,9 @@ export function orderSessions(items: SessionSummary[], pinned: Set<string>, orde
     return (Date.parse(b.updated_at || "") || 0) - (Date.parse(a.updated_at || "") || 0);
   });
 }
+
+export function sessionSource(s: SessionSummary) {
+  const origin = s.originator || '';
+  const label = /desktop/i.test(origin) ? 'Desktop' : /cli/i.test(origin) ? 'CLI' : origin || 'Codex';
+  return s.is_delegated ? (/desktop/i.test(origin) ? 'Desktop + Review' : 'Review') : label;
+}

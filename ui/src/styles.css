@@ -647,3 +647,9 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
 .model-list button:hover, .model-list button[aria-pressed=true] { background: var(--accent-bg); color: var(--accent); }
 .model-tools { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 @media (max-width: 460px) { .model-row { grid-template-columns: minmax(0,1fr); gap: 6px; } }
+
+.read-info { padding: 5px 16px; font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
+.read-info summary { cursor: pointer; opacity: .85; }
+.read-info code { user-select: text; }
+.turns-inner > * { content-visibility: auto; contain-intrinsic-size: auto 200px; }
+.turns-inner > .earlier { content-visibility: visible; }

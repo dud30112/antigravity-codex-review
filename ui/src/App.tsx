@@ -1,7 +1,7 @@
 import { effortLabel, effortsFor } from './components/ModelPicker';
 import { Quota } from './components/Quota';
 import { SessionList } from './components/SessionList';
-import { activity, clipText, readSet, saveSet } from './sessionView';
+import { activity, sessionSource, clipText, readSet, saveSet } from './sessionView';
 import { showOrganization } from './organization';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import type {
@@ -54,7 +54,7 @@ import {
 import { fmtRelTime, fmtTokens } from './format';
 
 function ResultSummary({detail,copy}:{detail:SessionDetail;copy:(text:string)=>void}) {
-  const turn = detail.turns.at(-1);
+  const turn = [...detail.turns].reverse().find(t => !t.compacted || t.assistant_messages.length || t.error_reason);
   if (!turn || detail.summary.status === 'running') return null;
   const result = turn.error_reason || turn.assistant_messages.filter(m=>m.phase !== 'commentary').map(m=>m.text).join('\n');
   if (!result) return null;
@@ -65,6 +65,7 @@ function ResultSummary({detail,copy}:{detail:SessionDetail;copy:(text:string)=>v
   </details>;
 }
 
+const PAGE = 12;
 function mergeDelta(prev: SessionDetail, delta: SessionDelta): SessionDetail {
   const turns = delta.reset ? [...delta.updated_turns] : [...prev.turns];
   if (!delta.reset) {
@@ -77,6 +78,9 @@ function mergeDelta(prev: SessionDetail, delta: SessionDelta): SessionDetail {
   }
   return {
     ...prev,
+    rollout_path: delta.rollout_path,
+    path_source: delta.path_source,
+    candidate_count: delta.candidate_count,
     summary: delta.summary ?? prev.summary,
     turns,
     cursor: delta.cursor,
@@ -140,6 +144,9 @@ export function App() {
   const [detail, setDetail] = useState<SessionDetail | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
   const metaTsRef = useRef<string>('');
+  const pageSize = useRef(PAGE);
+  const [paging, setPaging] = useState(false);
+  const [lastSync, setLastSync] = useState('');
   const cursorRef = useRef<number>(0);
   const draftsRef = useRef<Record<string, string>>({});
   const promptRef = useRef('');
@@ -303,13 +310,16 @@ export function App() {
   const loadDetail = useCallback(
     async (sid: string, silent = false) => {
       const reqSeq = ++detailReqSeqRef.current;
-      if (!silent) setLoadingDetail(true);
+      if (!silent) {
+        pageSize.current = PAGE;
+        setLoadingDetail(true);
+      }
       try {
         const res = await mcpBridge.callTool<{
           found: boolean;
           meta_ts: string;
           detail: SessionDetail | null;
-        }>('review_get_session_detail', { session_id: sid });
+        }>('review_get_session_detail', { session_id: sid, turn_limit: pageSize.current });
 
         // Guard against stale async response after user switched session (fixes C3)
         if (reqSeq !== detailReqSeqRef.current) return;
@@ -323,6 +333,12 @@ export function App() {
             migrateSessionId(sid, canonical);
           }
           setDetail(res.detail);
+          setLastSync(new Date().toLocaleTimeString());
+          setSessions(rows => rows.map(row => row.session_id === canonical ? res.detail!.summary : row));
+          if (!silent && res.detail.summary.round_count > PAGE) requestAnimationFrame(() => {
+            const box = document.querySelector('.turns-scroll');
+            if (box && selectedIdRef.current === canonical) box.scrollTop = box.scrollHeight;
+          });
           metaTsRef.current = res.meta_ts || '';
           cursorRef.current = res.detail.cursor || 0;
           setDetailError(false);
@@ -337,6 +353,35 @@ export function App() {
     },
     [migrateSessionId, showToast]
   );
+
+  const loadEarlier = async () => {
+    const id = selectedIdRef.current;
+    const before = detail?.turns[0]?.round_index;
+    if (!id || !before || paging) return;
+    const seq = detailReqSeqRef.current;
+    setPaging(true);
+    try {
+      const res = await mcpBridge.callTool<{detail: SessionDetail | null; meta_ts: string}>(
+        'review_get_session_detail', {session_id: id, turn_limit: PAGE, before_round: before}
+      );
+      if (id !== selectedIdRef.current || seq !== detailReqSeqRef.current) return;
+      if (!res.detail || res.meta_ts !== metaTsRef.current) {
+        void loadDetail(id, true);
+        return;
+      }
+      const older = res.detail.turns;
+      pageSize.current += older.length;
+      const box = document.querySelector('.turns-scroll');
+      const height = box?.scrollHeight || 0;
+      const top = box?.scrollTop || 0;
+      setDetail(prev => prev && prev.turns[0]?.round_index === before
+        ? {...prev, turns: [...older, ...prev.turns]} : prev);
+      requestAnimationFrame(() => {
+        if (box && id === selectedIdRef.current) box.scrollTop = top + box.scrollHeight - height;
+      });
+    } catch (err) { showToast(String(err)); }
+    finally { setPaging(false); }
+  };
 
   const selectSession = useCallback(
     (sid: string, fromUser = true) => {
@@ -477,7 +522,7 @@ export function App() {
             ? 1300
             : hasAnyRunning
               ? 4000
-              : 15000;
+              : 5000;
       return Math.min(30000, base * Math.pow(1.6, Math.min(consecutiveFailures, 3)));
     };
 
@@ -487,6 +532,7 @@ export function App() {
       if (!document.hidden) {
         try {
           const curSid = selectedIdRef.current;
+          const seq = detailReqSeqRef.current;
           if (curSid) {
             const res = await mcpBridge.callTool<{
               found: boolean;
@@ -494,12 +540,19 @@ export function App() {
               delta: SessionDelta | null;
             }>('review_poll_session_delta', {
               session_id: curSid,
+              turn_limit: pageSize.current,
               after_cursor: cursorRef.current,
               after_meta_ts: metaTsRef.current,
             });
             if (!active) return;
-            if (selectedIdRef.current === curSid && !res.found) throw new Error('Session not found');
+            if (seq !== detailReqSeqRef.current || selectedIdRef.current !== curSid) {
+              polling = false;
+              timer = window.setTimeout(tick, nextInterval());
+              return;
+            }
+            if (!res.found) throw new Error('Session not found');
             if (selectedIdRef.current === curSid && res.found && res.delta) {
+              setLastSync(new Date().toLocaleTimeString());
               const canonical = res.delta.summary?.session_id || res.delta.session_id;
               if (canonical && canonical !== curSid) {
                 migrateSessionId(curSid, canonical);
@@ -539,11 +592,13 @@ export function App() {
       }
     };
     document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('focus', onVisibility);
 
     return () => {
       active = false;
       if (timer) window.clearTimeout(timer);
       document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('focus', onVisibility);
     };
   }, [isSelectedRunning, hasAnyRunning, migrateSessionId]);
 
@@ -568,7 +623,7 @@ export function App() {
     let stopped = false;
     let busy = false;
     let timer: number;
-    const interval = hasAnyRunning ? 5000 : 30000;
+    const interval = hasAnyRunning ? 5000 : 15000;
     const schedule = (delay: number) => {
       window.clearTimeout(timer);
       if (!stopped && !document.hidden) timer = window.setTimeout(tick, delay);
@@ -582,10 +637,12 @@ export function App() {
     const resume = () => schedule(120);
     schedule(interval);
     document.addEventListener('visibilitychange', resume);
+    window.addEventListener('focus', resume);
     return () => {
       stopped = true;
       window.clearTimeout(timer);
       document.removeEventListener('visibilitychange', resume);
+      window.removeEventListener('focus', resume);
     };
   }, [hasAnyRunning, loadSessions]);
 
@@ -632,6 +689,7 @@ export function App() {
     try {
       const res = await mcpBridge.callTool<{ started: boolean; error?: string }>('review_send_followup', {
         session_id: targetSid,
+        expected_revision: metaTsRef.current,
         prompt: text,
         web_search: webSearch,
         model: selectedModel || undefined,
@@ -640,6 +698,7 @@ export function App() {
       if (!res.started) {
         if (selectedIdRef.current === targetSid) setPrompt(text);
         draftsRef.current[targetSid] = text;
+        if (selectedIdRef.current === targetSid) void loadDetail(targetSid, true);
         showToast(res.error || 'Failed to send follow-up');
       } else {
         void loadDetail(targetSid, true);
@@ -1201,10 +1260,20 @@ export function App() {
                     </div>
                   </div>
 
+                  <details class="read-info" key={detail.summary.session_id}>
+                    <summary>{sessionSource(detail.summary)} · {detail.summary.round_count} {locale.startsWith('zh') ? '轮' : 'turns'} · {t(locale,'diagnostics')}</summary>
+                    <div>{detail.path_source === 'sqlite' ? 'Codex SQLite' : detail.path_source === 'stale_index'
+                      ? t(locale,'staleIndex') : detail.path_source === 'scan' ? t(locale,'scanned') : 'Review'}
+                      {' · '}{detail.candidate_count ?? 0} {locale.startsWith('zh') ? '个记录文件' : 'files'}
+                      {' · '}{detailError ? t(locale,'syncRetry') : t(locale,'syncedAt') + ' ' + lastSync}</div>
+                    <code>{detail.rollout_path}</code>
+                  </details>
                   <ResultSummary detail={detail} copy={copyText} />
                   {/* Open Reading Turns Stream */}
                   <div class="turns-scroll" onClick={handleMarkdownClick}>
                     <div class="turns-inner">
+                      {detail.turns[0]?.round_index > 1 && <button class="btn-ghost earlier" disabled={paging}
+                        onClick={loadEarlier}>{t(locale, 'earlier')} · {detail.turns[0].round_index - 1}</button>}
                       {detail.turns.map((turn) => (
                         <TurnView
                           key={turn.turn_id}
@@ -1592,6 +1661,7 @@ function TurnView({
       <div class="turn-meta">
         <span class="turn-badge">{t(locale, 'round', { n: turn.round_index })}</span>
         <span class={`dot dot-${turn.status}`} />
+        {turn.compacted && <span class="muted small">{locale.startsWith('zh') ? '上下文已压缩' : 'Context compacted'}</span>}
         {turn.model && <span class="muted mono small">{turn.model}</span>}
         {turn.effort && <span class="muted small">· {turn.effort}</span>}
         {turn.duration_ms ? (

@@ -186,6 +186,7 @@ def _duration_ms_from_obj(duration: Any, started_ms: Any = None, completed_ms: A
 class _TurnAccumulator:
     round_index: int
     turn_id: str
+    compacted: bool = False
     status: TurnStatus = "completed"
     model: str | None = None
     effort: str | None = None
@@ -248,6 +249,7 @@ class _TurnAccumulator:
 
         changed_files = list(self.changed_files_by_path.values())
         return TurnDetail(
+            compacted=self.compacted,
             round_index=self.round_index,
             turn_id=self.turn_id,
             status=status,
@@ -329,7 +331,7 @@ class RolloutParseState:
         size = stat.st_size
 
         was_reset = False
-        if size < self.offset:
+        if size < self.offset or (self.offset and size == self.file_size and mtime_ns != self.file_mtime_ns):
             self._reset()
             was_reset = True
 
@@ -409,6 +411,9 @@ class RolloutParseState:
 
         if rec_type == "session_meta":
             self._handle_session_meta(payload, timestamp)
+        elif rec_type == "compacted" and self.active_turn_id in self.turns_by_id:
+            current = self.turns_by_id[self.active_turn_id]
+            current.compacted = current.dirty = True
         elif rec_type == "turn_context":
             self._handle_turn_context(payload, timestamp)
         elif rec_type == "event_msg":

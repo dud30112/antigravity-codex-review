@@ -456,3 +456,38 @@ def test_long_assistant_message_is_not_truncated(tmp_path: Path) -> None:
     rendered = detail.turns[0].assistant_messages[0].text
     assert rendered == long_text
     assert "[truncated]" not in rendered
+
+
+def test_desktop_pointer_wins_and_switch_resets_equal_cursor(tmp_path):
+    import sqlite3
+    from contextlib import closing
+    import os
+
+    root = tmp_path / "sessions"
+    root.mkdir()
+    old = root / "rollout-old.jsonl"
+    new = root / "rollout-new_part.jsonl"
+    old.write_bytes(FIXTURE_PATH.read_bytes())
+    new.write_bytes(old.read_bytes().replace(b"turn-001", b"turn-002"))
+    os.utime(old, (2000000000, 2000000000))
+    sid = "11111111-2222-3333-4444-555555555555"
+    store = SessionStore(root)
+    assert store.get_session_detail(sid)[0].rollout_path == str(old)
+    with closing(sqlite3.connect(tmp_path / "state_5.sqlite")) as db:
+        db.execute("CREATE TABLE threads(id TEXT, rollout_path TEXT)")
+        db.execute("INSERT INTO threads VALUES (?,?)", (sid, str(new)))
+        db.commit()
+        [summary] = store.list_sessions()
+        detail, revision = store.get_session_detail(sid)
+        assert detail.summary == summary
+        assert detail.rollout_path == str(new) and detail.candidate_count == 2
+        assert detail.turns[0].turn_id == "turn-002"
+        db.execute("UPDATE threads SET rollout_path=?", (str(old),))
+        db.commit()
+        delta, _ = store.poll_session_delta(sid, detail.cursor, after_meta_ts=revision)
+        assert delta.reset and delta.updated_turns[0].turn_id == "turn-001"
+        old.unlink()
+        assert store.get_session_detail(sid)[0].path_source == "stale_index"
+        new.write_bytes(new.read_bytes().replace(b"turn-002", b"turn-003"))
+        os.utime(new, (1900000000, 1900000000))
+        assert store.get_session_detail(sid)[0].turns[0].turn_id == "turn-003"

@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import threading
 import time
-from contextlib import suppress
+from contextlib import closing, suppress
 from pathlib import Path
 
 from pydantic import BaseModel, ValidationError
@@ -309,6 +310,9 @@ def _merge_summary_with_delegation(
     if latest.status == "running":
         updates["status"] = "running"
         updates["active_run_id"] = latest.run_id
+    elif summary.status == "running":
+        updates["activity"] = summary.activity
+        updates["task_started_at"] = summary.task_started_at
     elif current and latest.status in ("failed", "cancelled"):
         updates["status"] = "aborted"
     elif current and latest.status == "completed":
@@ -347,6 +351,8 @@ class SessionStore:
         self._cache_lock = threading.RLock()
         self._states_by_path: dict[Path, RolloutParseState] = {}
         self._path_by_session_id: dict[str, Path] = {}
+        self._headers: dict[Path, tuple[tuple[int, int], str]] = {}
+        self._path_info: dict[str, tuple[str, int]] = {}
         self._index_titles: dict[str, str] = {}
         self._index_mtime_ns: int = -1
         self._index_size: int = -1
@@ -619,8 +625,9 @@ class SessionStore:
         now_ts: float | None = None,
     ) -> list[SessionSummary]:
         self._refresh_session_index()
-        files = self._discover_rollout_files(archived=archived)
-        other_files = self._discover_rollout_files(archived=not archived)
+        catalog = self._catalog()
+        files = sorted((item for item in catalog.values() if self._is_in_archived_dir(item[1]) == archived),
+                       key=lambda item: item[0].st_mtime_ns, reverse=True)
         delegations = self._delegations_map()
         cached_summaries = self._load_summary_cache()
         q = query.strip().lower()
@@ -632,25 +639,8 @@ class SessionStore:
         summaries: list[SessionSummary] = []
         seen_session_ids: set[str] = set()
 
-        # Quick lookup of session IDs present in the opposite directory (active vs archived)
-        # so Desktop archive/unarchive stays bidirectionally consistent with Review delegations.
-        other_names = [path.name for _, path in other_files]
-        other_cached_ids: set[str] = set()
-        for _, path in other_files:
-            st_obj = self._states_by_path.get(path)
-            if st_obj is not None:
-                other_cached_ids.add(st_obj.session_id)
-            elif cached_summaries:
-                ce = cached_summaries.get(_summary_cache_key(path))
-                if ce is not None:
-                    other_cached_ids.add(ce.session_id)
-
         def _exists_in_other(sid: str | None) -> bool:
-            if not sid:
-                return False
-            if sid in other_cached_ids:
-                return True
-            return any(sid in name for name in other_names)
+            return bool(sid and sid in catalog and self._is_in_archived_dir(catalog[sid][1]) != archived)
 
         for stat, path in files:
             summary: SessionSummary | None = None
@@ -739,7 +729,7 @@ class SessionStore:
                     continue
                 if summary.changed_file_count > 0 or summary.command_count > 0:
                     continue
-                detail, _ = self._get_session_detail(summary.session_id, now_ts=None)
+                detail, _ = self._get_session_detail(summary.session_id, now_ts=None, indexed=True)
                 if detail is None:
                     continue
                 if detail.summary.status == "running" or detail.summary.active_run_id:
@@ -798,25 +788,90 @@ class SessionStore:
                         return entry.changed_file_paths.copy()
             return []
 
-    def _resolve_session_path(self, session_id: str) -> tuple[Path | None, bool]:
-        cached = self._path_by_session_id.get(session_id)
-        if cached is not None and cached.exists():
-            return cached, self._is_in_archived_dir(cached)
+    def _desktop_paths(self, sid: str | None = None) -> dict[str, str]:
+        db = self.sessions_dir.parent / "state_5.sqlite"
+        if db.is_file():
+            try:
+                with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True, timeout=.1)) as conn:
+                    query = "SELECT id, rollout_path FROM threads"
+                    rows = conn.execute(query) if sid is None else conn.execute(query + " WHERE id = ?", (sid,))
+                    return {key: _summary_cache_key(Path(path.removeprefix("\\\\?\\")))
+                            for key, path in rows
+                            if isinstance(path, str) and path}
+            except (sqlite3.Error, OSError, ValueError):
+                pass
+        return {}
 
-        for is_archived in (False, True):
-            files = self._discover_rollout_files(archived=is_archived)
-            for _, path in files:
-                if session_id in path.name:
-                    self._ensure_state(path)
-                    return path, is_archived
-            for _, path in files:
-                try:
-                    state = self._ensure_state(path)
-                except OSError:
-                    continue
-                if state.session_id == session_id:
-                    return path, is_archived
-        return None, False
+    def _file_id(self, path: Path, stat: os.stat_result) -> str:
+        entry = self._load_summary_cache().get(_summary_cache_key(path))
+        if entry and (entry.mtime_ns, entry.size) == (stat.st_mtime_ns, stat.st_size):
+            return entry.session_id
+        stamp = (stat.st_mtime_ns, stat.st_size)
+        known = self._headers.get(path)
+        if known and known[0] == stamp:
+            return known[1]
+        # Filenames may contain both a thread id and a continuation id.
+        with suppress(ValueError, AttributeError, TypeError, KeyError):
+            with path.open("rb") as fh:
+                first = json.loads(fh.readline(1024 * 1024))
+            if first.get("type") == "session_meta":
+                data = first["payload"]
+                sid = data.get("id") or data.get("session_id")
+                if isinstance(sid, str) and sid:
+                    self._headers[path] = (stamp, sid)
+                    return sid
+        return self._ensure_state(path).session_id
+
+    def _catalog(self) -> dict[str, tuple[os.stat_result, Path]]:
+        desktop = self._desktop_paths()
+        candidates: dict[str, list[tuple[os.stat_result, Path]]] = {}
+        for archived in (False, True):
+            for stat, path in self._discover_rollout_files(archived=archived):
+                with suppress(OSError):
+                    sid = self._file_id(path, stat)
+                    candidates.setdefault(sid, []).append((stat, path))
+        selected = {}
+        self._path_info = {}
+        for sid, files in candidates.items():
+            # Active files precede archived ones, newest first within each root.
+            chosen = next((pair for pair in files if _summary_cache_key(pair[1]) == desktop.get(sid)), None)
+            source = "sqlite" if chosen else ("stale_index" if sid in desktop else "scan")
+            selected[sid] = chosen or files[0]
+            self._path_info[sid] = (source, len(files))
+        self._headers = {path: self._headers[path] for files in candidates.values()
+                         for _, path in files if path in self._headers}
+        self._path_by_session_id = {sid: pair[1] for sid, pair in selected.items()}
+        return selected
+
+    def _resolve_session_path(self, session_id: str, *, indexed: bool = False) -> tuple[Path | None, bool]:
+        if not indexed:
+            # The list refresh recounts candidates. A tail poll only needs to recheck
+            # the authoritative pointer when it still resolves to the same file.
+            cached = self._path_by_session_id.get(session_id)
+            if (cached and self._path_info.get(session_id, ("", 0))[0] == "sqlite"
+                    and self._desktop_paths(session_id).get(session_id) == _summary_cache_key(cached)):
+                with suppress(OSError):
+                    if self._file_id(cached, cached.stat()) == session_id:
+                        return cached, self._is_in_archived_dir(cached)
+            self._catalog()
+        path = self._path_by_session_id.get(session_id)
+        return path, bool(path and self._is_in_archived_dir(path))
+
+    def matches_snapshot(self, sid: str, snapshot: str) -> bool:
+        with self._cache_lock:
+            path, archived = self._resolve_session_path(sid)
+            if path is None or archived:
+                return False
+            stat = path.stat()
+            return json.dumps([str(path), stat.st_mtime_ns, stat.st_size]) == snapshot
+
+    def _timeline_revision(self, path: Path, sid: str, meta: str, now_ts: float | None) -> str:
+        # Offset alone cannot distinguish two files of identical size.
+        state = self._states_by_path[path]
+        latest = state.turns_by_id.get(state.active_turn_id)
+        stale = bool(latest and latest.status == "running" and state._is_stale_running(now_ts))
+        return json.dumps([meta, str(path), self._path_info.get(sid), self._index_titles.get(sid),
+                           stale, state.file_mtime_ns], ensure_ascii=False)
 
     def get_session_detail(
         self,
@@ -827,7 +882,7 @@ class SessionStore:
         with self._cache_lock:
             return self._get_session_detail(session_id, now_ts=now_ts)
 
-    def _get_session_detail(self, session_id: str, *, now_ts: float | None) -> tuple[SessionDetail | None, str]:
+    def _get_session_detail(self, session_id: str, *, now_ts: float | None, indexed: bool = False) -> tuple[SessionDetail | None, str]:
         self._refresh_session_index()
         delegation = self._get_delegation(session_id)
         meta_ts = _revision(delegation)
@@ -836,7 +891,7 @@ class SessionStore:
         path, path_archived = (
             (None, False)
             if delegation and delegation.session_id is None
-            else self._resolve_session_path(resolved_sid)
+            else self._resolve_session_path(resolved_sid, indexed=indexed)
         )
         if path is None:
             if delegation is not None:
@@ -858,7 +913,9 @@ class SessionStore:
                 "turns": merged_turns,
             }
         )
-        return detail, meta_ts
+        detail.rollout_path = str(path)
+        detail.path_source, detail.candidate_count = self._path_info[resolved_sid]
+        return detail, self._timeline_revision(path, resolved_sid, meta_ts, now_ts)
 
     def poll_session_delta(
         self,
@@ -921,9 +978,16 @@ class SessionStore:
             state = RolloutParseState(path=path)
         self._retain_state(path, state)
 
+        before = state.offset
         changed, was_reset, dirty_ids = state.feed_file()
         self._path_by_session_id[state.session_id] = path
 
+        meta_ts = self._timeline_revision(path, resolved_sid, meta_ts, now_ts)
+        if after_meta_ts.startswith("["):
+            meta_changed = after_meta_ts != meta_ts
+            if meta_changed and changed and not was_reset and after_cursor == before < state.offset:
+                with suppress(ValueError, TypeError):
+                    meta_changed = json.loads(after_meta_ts)[:-1] != json.loads(meta_ts)[:-1]
         client_behind = after_cursor < state.offset
         client_ahead = after_cursor > state.offset
         if not changed and not client_behind and not client_ahead and not meta_changed:
@@ -950,7 +1014,7 @@ class SessionStore:
             or client_ahead
             or (after_cursor == 0)
             or meta_changed
-            or (client_behind and (not dirty_ids or synthetic_timeline))
+            or (client_behind and (after_cursor != before or not dirty_ids or synthetic_timeline))
         )
         if need_full_turns:
             updated_turns = all_turns
@@ -975,6 +1039,9 @@ class SessionStore:
                 session_id=state.session_id,
                 changed=True,
                 reset=need_full_turns,
+                rollout_path=str(path),
+                path_source=self._path_info[resolved_sid][0],
+                candidate_count=self._path_info[resolved_sid][1],
                 cursor=state.offset,
                 file_size=state.file_size,
                 summary=summary,

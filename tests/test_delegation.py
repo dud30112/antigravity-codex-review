@@ -1000,3 +1000,33 @@ def test_write_full_output_succeeds_even_if_prune_raises(
     out = delegate_cli._write_full_output(tmp_path / "outputs", "run-safe", "hello full output")
     assert out is not None
     assert Path(out).read_text(encoding="utf-8").strip() == "hello full output"
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_native_session_resume_snapshot(tmp_path, monkeypatch, changed):
+    sessions = tmp_path / "sessions"
+    sessions.mkdir()
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    monkeypatch.setenv("CODEX_REVIEW_SESSIONS_DIR", str(sessions))
+    path = sessions / FIXTURE_PATH.name
+    shutil.copyfile(FIXTURE_PATH, path)
+    sid = json.loads(path.read_text(encoding="utf8").splitlines()[0])["payload"]["id"]
+    before = path.stat()
+    monkeypatch.setenv("CODEX_REVIEW_SNAPSHOT", json.dumps([str(path), before.st_mtime_ns, before.st_size]))
+    if changed:
+        with path.open("a", encoding="utf8") as fh:
+            fh.write("{}\n")
+    store = DelegationStore(tmp_path / "data")
+    store.start_round(run_id="run-cross", session_id=sid, workspace_dir=str(tmp_path),
+                      prompt="Continue", isolation_mode="workspace-write", source_model="Codex Review")
+    fake = _create_fake_codex_cmd(tmp_path, sid)
+    code, result = run_delegation(parse_args([
+        "--session-id", sid, "--run-id", "run-cross", "--cwd", str(tmp_path),
+        "--prompt", "Continue", "--data-dir", str(store.data_dir),
+        "--codex-bin", str(fake), "--source-model", "Codex Review", "--no-desktop-project-sync",
+    ]))
+    assert (code != 0) == changed, result
+    assert (tmp_path / "round2.txt").exists() != changed
+    detail, _ = SessionStore(sessions, delegation_store=store).get_session_detail(sid)
+    assert detail.summary.session_id == sid and len(detail.turns) == 2
+    assert detail.turns[0].turn_id == "turn-001"

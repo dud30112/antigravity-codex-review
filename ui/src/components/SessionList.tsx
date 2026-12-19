@@ -1,5 +1,5 @@
 import { useState } from 'preact/hooks';
-import { activity, orderSessions, readSet, saveSet } from '../sessionView';
+import { activity, sessionSource, orderSessions, readSet, saveSet } from '../sessionView';
 import type { SessionSummary } from '../types';
 import type { Locale } from '../i18n';
 
@@ -43,6 +43,7 @@ export function SessionList({ sessions, pinned, order, selectedId, locale, selec
                       <span class="tabular">{fmtRelTime(s.updated_at, locale)}</span>
                     </div>
                     <div class="sc-row3">
+                      <span class="meta-chip truncate">{sessionSource(s)}</span>
                       {s.isolation_mode && (
                         <span class={`mode-tag mode-${s.isolation_mode}`}>{s.isolation_mode}</span>
                       )}
