@@ -11,6 +11,8 @@ import time
 from ctypes import wintypes
 from dataclasses import dataclass, field
 
+from server.execution import process_identity
+from server.models import BUSY_STATES
 from server.delegation_store import DelegationStore, is_process_alive
 
 
@@ -173,11 +175,11 @@ def cancel_delegation(
         target_round = next((r for r in rec.rounds if r.run_id == run_id), None)
     else:
         for rnd in reversed(rec.rounds):
-            if rnd.status == "running":
+            if rnd.status in BUSY_STATES:
                 target_round = rnd
                 break
 
-    if target_round is None or target_round.status != "running":
+    if target_round is None or target_round.status not in BUSY_STATES:
         return CancelResult(
             cancelled=False,
             already_finished=True,
@@ -186,36 +188,43 @@ def cancel_delegation(
             message="Delegation is not currently running.",
         )
 
-    # Mark cancelled BEFORE terminating child_pid so delegate_cli emits a clean cancelled summary.
-    store.update_round(
-        target_round.run_id,
-        status="cancelled",
-        error_summary=reason,
-        ended=True,
-    )
+    rid = target_round.run_id
+    sid = rec.session_id or rec.record_id
+    if session_id and session_id not in (sid, rid, rec.record_id):
+        return CancelResult(False, session_id=sid, run_id=rid, message="Session changed. Refresh first.")
+    updated = store.update_round(rid, status="cancelling", error_summary=reason)
+    target = next((r for r in updated.rounds if r.run_id == rid), None) if updated else None
+    if not target or target.status != "cancelling":
+        return CancelResult(False, True, sid, rid, message="Delegation already finished.")
 
     terminated: list[int] = []
-    child_pid = target_round.child_pid
-    wrapper_pid = target_round.pid
 
-    if child_pid and child_pid != os.getpid() and is_process_alive(child_pid):
-        if terminate_process_tree(child_pid, wait_seconds=1.5):
-            terminated.append(child_pid)
+    def stop(pid, expected):
+        if not pid or not is_process_alive(pid):
+            return
+        if pid == os.getpid() or not expected or process_identity(pid) != expected:
+            return
+        try:
+            if terminate_process_tree(pid, wait_seconds=1.5):
+                terminated.append(pid)
+        except OSError:
+            pass
 
-    # Allow delegate_cli wrapper a short window to flush its compact cancelled JSON summary cleanly.
-    if wrapper_pid and wrapper_pid != os.getpid():
+    stop(target.child_pid, target.child_identity)
+    if target.pid and target.pid != os.getpid():
         deadline = time.monotonic() + 1.2
-        while time.monotonic() < deadline and is_process_alive(wrapper_pid):
+        while time.monotonic() < deadline and is_process_alive(target.pid):
             time.sleep(0.05)
-        if is_process_alive(wrapper_pid):
-            if terminate_process_tree(wrapper_pid, wait_seconds=1.5):
-                terminated.append(wrapper_pid)
+        stop(target.pid, target.pid_identity)
 
-    return CancelResult(
-        cancelled=True,
-        already_finished=False,
-        session_id=rec.session_id or rec.record_id,
-        run_id=target_round.run_id,
-        terminated_pids=terminated,
-        message="Delegation cancelled.",
-    )
+    # A child can be registered while the cancellation request is in flight.
+    fresh = store.get_by_run_id(rid)
+    latest = next((r for r in fresh.rounds if r.run_id == rid), target) if fresh else target
+    if latest.child_pid != target.child_pid:
+        stop(latest.child_pid, latest.child_identity)
+    if is_process_alive(latest.child_pid) or is_process_alive(latest.pid):
+        msg = "停止失败，进程仍在运行或无法核实身份。请检查后重试。"
+        store.update_round(rid, status="stop_failed", error_summary=msg)
+        return CancelResult(False, False, sid, rid, terminated, msg)
+    store.update_round(rid, status="cancelled", error_summary=reason, ended=True)
+    return CancelResult(True, False, sid, rid, terminated, "Delegation cancelled.")

@@ -15,7 +15,6 @@ import sys
 import tempfile
 import threading
 import time
-import uuid
 from contextlib import closing, suppress
 from pathlib import Path
 from typing import Any
@@ -29,10 +28,11 @@ from mcp import types
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
+from server.settings_tools import register_settings
 from server.organization import Organizer
 from server.reading import compact
 from server.codex_desktop import (
-    prompt_title, QuotaConnection,
+    prompt_title, QuotaConnection, ensure_codex_project_and_bind,
     archive_codex_thread,
     batch_codex_thread_action,
     delete_codex_thread,
@@ -53,21 +53,18 @@ from server.delegation_store import (
     utc_now_iso,
 )
 from server.doctor import run_doctor
-from server.models import IsolationMode
+from server.models import BUSY_STATES, IsolationMode
+from server.execution import blocked, conflicts, request_run_id, reservation
 from server.overview_builder import build_profile_overview
 from server.process_control import cancel_delegation
 from server.routing_policy import (
     DEFAULT_REASONING_EFFORT,
     MODEL_INHERIT,
-    ROUTING_MODE_LABELS,
     VALID_REASONING_EFFORT_SETTINGS,
-    ReviewSettings,
     _normalize_reasoning_effort,
     load_settings,
-    save_routing_mode,
-    save_settings,
-    save_ui_locale,
 )
+from server.session_search import SearchCancelled
 from server.session_store import SessionStore, default_codex_home
 
 APP_URI = "ui://antigravity-codex-review/app.html"
@@ -213,7 +210,7 @@ def create_server(
     )
     mcp = MCPServer(
         name="Codex Review",
-        version="0.3.5",
+        version="0.3.6",
     )
     quota_cache: dict[str, Any] = {"ts": 0.0, "data": None}
     quota_refresh_lock = threading.Lock()
@@ -438,7 +435,10 @@ def create_server(
         project_dir: str = "",
         status: str = "",
         pinned_ids: list[str] | None = None,
+        query_token: str = "",
     ) -> dict[str, Any]:
+        if query_token:
+            store.begin_search(query_token)
         clamped_limit = max(1, min(limit, 200))
         clamped_offset = max(0, offset)
         norm_proj = os.path.normcase(os.path.normpath(project_dir.strip())) if project_dir.strip() else ""
@@ -453,7 +453,7 @@ def create_server(
                 return dict(cached[1])
 
         fetch_count = None if norm_status or pins else (clamped_offset + clamped_limit + 1)
-        all_fetched, archived_count, running_ids = store.listing(query=query, limit=fetch_count, archived=archived, project_dir=norm_proj)
+        all_fetched, archived_count, running_ids = store.listing(query_token=query_token, query=query, limit=fetch_count, archived=archived, project_dir=norm_proj)
         if norm_status == "local":
             all_fetched = [s for s in all_fetched if not s.is_delegated]
         elif norm_status == "delegated":
@@ -494,7 +494,7 @@ def create_server(
         with list_cache_lock:
             # A temporary run ID can become a canonical thread between two polls.
             if list_cache_gen == gen_before and not any(s.status == "running" for s in sessions + pinned):
-                if len(list_cache) > 32:
+                if len(list_cache) >= 32:
                     list_cache.clear()
                 list_cache[cache_key] = (finished_at, result)
         return dict(result)
@@ -506,7 +506,7 @@ def create_server(
         meta=APP_ONLY_META,
         structured_output=False,
     )
-    def review_list_sessions(
+    async def review_list_sessions(
         query: str = "",
         limit: int = DEFAULT_PAGE_SIZE,
         offset: int = 0,
@@ -514,19 +514,16 @@ def create_server(
         project_dir: str = "",
         status: str = "",
         pinned_ids: list[str] | None = None,
+        query_token: str = "",
     ) -> types.CallToolResult:
-        payload = {
-            **_session_list_payload(
-                query,
-                limit,
-                offset=offset,
-                archived=bool(archived),
-                project_dir=project_dir,
-                status=status,
-                pinned_ids=pinned_ids,
-            ),
-            **load_settings(resolved_data_dir, extra_efforts=_catalog_efforts()).to_dict(),
-        }
+        try:
+            page = await asyncio.to_thread(
+                _session_list_payload, query, limit, offset=offset, archived=bool(archived),
+                project_dir=project_dir, status=status, pinned_ids=pinned_ids, query_token=query_token,
+            )
+        except SearchCancelled:
+            return response({"cancelled": True, "sessions": [], "has_more": False})
+        payload = {**page, **load_settings(resolved_data_dir, extra_efforts=_catalog_efforts()).to_dict()}
         return types.CallToolResult(
             content=[types.TextContent(type="text", text=f"{len(payload['sessions'])} sessions")],
             structured_content=payload,
@@ -659,23 +656,71 @@ def create_server(
 
     @mcp.tool(name="review_preview_route", title="Preview model selection", meta=APP_ONLY_META, structured_output=False)
     def review_preview_route(mode: str = "workspace-write", model: str = "", reasoning_effort: str = "",
-                             previous_model: bool = False, task_tier: str = "standard") -> types.CallToolResult:
-        from server.delegate_cli import _resolve_settings_route, _remaining_5h, effective_selection
+                             previous_model: bool = False, task_tier: str = "standard",
+                             inherited_effort: bool = False) -> types.CallToolResult:
+        from server.delegate_cli import _resolve_settings_route, _remaining_5h, final_selection
         catalog, efforts = _get_cached_catalog()
         settings = load_settings(resolved_data_dir, extra_efforts=efforts)
         with quota_refresh_lock:
-            quota = quota_cache["data"] if time.monotonic()-quota_cache["ts"] < 60 else None
+            quota = quota_cache["data"] if time.monotonic()-quota_cache["ts"] < 10 else None
         quota = quota or {}
         route = _resolve_settings_route(settings,settings.routing_mode,task_tier,mode,
             _remaining_5h(quota), reasoning_effort or None, weekly=_remaining_5h(quota,10080),extra_efforts=efforts)
-        chosen, depth, note = effective_selection(settings,route,model or None,reasoning_effort or None,
-            mode,catalog,efforts,previous=previous_model,quota=quota)
-        reason = (note or ("previous" if previous_model else "manual")) if model else (route.guardrail_note or route.reason)
+        result = final_selection(settings,route,model or None,reasoning_effort or None,
+            mode,catalog,efforts,previous=previous_model,quota=quota,inherited_effort=inherited_effort)
+        chosen, depth, note = result.model, result.effort, result.warning
+        reason = result.guardrail_note or note or (("previous" if previous_model else "manual") if model else route.reason)
         return types.CallToolResult(content=[types.TextContent(type="text",text="ok")],structured_content={
             "model":chosen,"effort":depth,"reason":reason,"confirm":not model and route.requires_confirmation,
             "upgrade":route.recommended_model,"upgrade_effort":route.recommended_effort,
-            "guarded":bool((not model and route.guardrail_triggered) or (previous_model and chosen!=model)),
+            "guarded":result.guardrail_triggered,
         })
+
+    def response(payload: dict, message: str = "ok") -> types.CallToolResult:
+        return types.CallToolResult(content=[types.TextContent(type="text", text=message)], structured_content=payload)
+
+    def receipt(request_id: str) -> dict:
+        try:
+            rid = request_run_id(request_id) if request_id else ""
+        except ValueError:
+            rid = ""
+        rec = delegation_store.get_by_run_id(rid) if rid else None
+        if not rec:
+            return {"started": False}
+        rnd = next(r for r in rec.rounds if r.run_id == rid)
+        return {"started": True, "session_id": rec.session_id, "run_id": rid, "status": rnd.status}
+
+    @mcp.tool(name="review_request_status", title="Check delegation receipt", meta=APP_ONLY_META, structured_output=False)
+    def review_request_status(request_id: str) -> types.CallToolResult:
+        return response(receipt(request_id))
+
+    @mcp.tool(name="review_workspace_status", title="Check writers in a workspace", meta=APP_ONLY_META, structured_output=False)
+    async def review_workspace_status(workspace_dir: str) -> types.CallToolResult:
+        path = _resolve_workspace_dir(workspace_dir)
+        collision = await asyncio.to_thread(conflicts, delegation_store, path, "workspace-write", sessions=store)
+        return response({"busy": collision == "writer"})
+
+    @mcp.tool(name="review_sync_project", title="Retry project binding", meta=APP_ONLY_META, structured_output=False)
+    def review_sync_project(session_id: str) -> types.CallToolResult:
+        with followup_lock, reservation(resolved_data_dir):
+            settings = load_settings(resolved_data_dir, extra_efforts=_catalog_efforts())
+            detail, _ = store.get_session_detail(session_id)
+            if not settings.desktop_sync_enabled:
+                return response({"ok":False, "error":"请先开启 Desktop 项目同步。"})
+            if (not detail or detail.summary.session_id != session_id or detail.summary.archived
+                    or blocked(detail.summary) or not detail.summary.project_dir or not detail.rollout_path
+                    or detail.cursor != detail.file_size):
+                return response({"ok":False, "error":"会话未就绪，不能重新绑定。"})
+            project = Path(detail.summary.project_dir)
+            if not project.is_absolute() or not project.is_dir():
+                return response({"ok":False, "error":"项目目录不可用。"})
+            sync = ensure_codex_project_and_bind(project, session_id, codex_home=store.sessions_dir.parent,
+                       sync_sqlite=settings.sync_codex_desktop_sqlite, allow_create=True, use_rpc=True)
+            store.invalidate_session(session_id)
+            _invalidate_list_cache()
+            warning = " ".join(sync.get("warnings") or [])
+            ok = bool(sync.get("bound") and sync.get("sync_status") != "failed")
+            return response({"ok":ok, "warning":warning, "error":None if ok else warning or "绑定未通过验证。"})
 
     def launch_delegation(
         *,
@@ -685,6 +730,8 @@ def create_server(
         title: str,
         web_search: bool,
         session_id: str | None = None,
+        request_id: str = "",
+        inherited_effort: bool = False,
         snapshot: str = "",
         previous_model: bool = False,
         task_tier: str = "standard",
@@ -735,7 +782,17 @@ def create_server(
                         f"Supported: {', '.join(supported)}."
                     )
 
-        run_id = f"run-{uuid.uuid4().hex[:10]}"
+        try:
+            run_id = request_run_id(request_id)
+        except ValueError:
+            return launch_error("Invalid request ID.")
+        if request_id and (prior := receipt(request_id))["started"]:
+            return response(prior)
+        original = delegation_store.get_by_session_id(session_id) if session_id else None
+        overlap = conflicts(delegation_store, workspace_dir, isolation_mode, original.worktree_path if original else None, sessions=store)
+        if overlap == "writer":
+            message = "同一工作区已有写入任务，请等待其结束后重试。"
+            return response({"started":False, "busy":True, "workspace_busy":True, "error":message}, message)
         prompt_path = None
         stderr_log_path: Path | None = None
         stderr_fh = None
@@ -777,6 +834,8 @@ def create_server(
                 command.extend(["--title", title])
             if task_tier != "standard":
                 command.extend(["--task-tier",task_tier])
+            if inherited_effort:
+                command.append("--inherited-effort")
             if previous_model and explicit_model:
                 command.append("--previous-model")
             if web_search:
@@ -836,6 +895,8 @@ def create_server(
         ).start()
         _invalidate_list_cache()
         payload: dict[str, Any] = {"started": True, "run_id": run_id}
+        if overlap == "reader":
+            payload["warning"] = "当前工作区有并行读写任务，文件内容可能变化。"
         if session_id:
             payload["session_id"] = session_id
             message = "Follow-up started."
@@ -856,6 +917,7 @@ def create_server(
     def review_create_session(
         workspace_dir: str,
         prompt: str,
+        request_id: str = "",
         title: str = "",
         mode: str = "workspace-write",
         task_tier: str = "standard",
@@ -874,16 +936,17 @@ def create_server(
         except (OSError, RuntimeError, ValueError) as exc:
             return launch_error(str(exc))
         effective_title = title.strip() or prompt_title(stripped_prompt)
-        return launch_delegation(
-            workspace_dir=resolved,
-            prompt=prompt,
-            isolation_mode=mode,
-            task_tier=task_tier,
-            title=effective_title,
-            web_search=web_search,
-            model=model,
-            reasoning_effort=reasoning_effort,
-        )
+        with followup_lock, reservation(resolved_data_dir):
+            return launch_delegation(
+                workspace_dir=resolved, request_id=request_id,
+                prompt=prompt,
+                isolation_mode=mode,
+                task_tier=task_tier,
+                title=effective_title,
+                web_search=web_search,
+                model=model,
+                reasoning_effort=reasoning_effort,
+            )
 
     @mcp.tool(
         name="review_send_followup",
@@ -895,6 +958,11 @@ def create_server(
         session_id: str,
         prompt: str,
         expected_revision: str = "",
+        request_id: str = "",
+        mode: str = "",
+        inherited_effort: bool = False,
+        expected_workspace: str = "",
+        confirm_write: bool = False,
         previous_model: bool = False,
         web_search: bool = False,
         model: str | None = None,
@@ -914,6 +982,8 @@ def create_server(
                 guard.execute("BEGIN IMMEDIATE")
             except sqlite3.OperationalError:
                 return launch_error("Review is reserving a follow-up. Please retry.", busy=True)
+            if request_id and (prior := receipt(request_id))["started"]:
+                return response(prior)
             detail, revision = store.get_session_detail(session_id)
             if expected_revision and expected_revision != revision:
                 return launch_error("会话已更新，请核对最新内容后重新发送。", busy=True)
@@ -927,34 +997,41 @@ def create_server(
             )):
                 return launch_error("Codex is updating this session. Refresh before sending.", busy=True)
             existing = delegation_store.get_by_session_id(session_id)
-            if detail.summary.status == "running" or (
-                existing and any(round_rec.status == "running" for round_rec in existing.rounds)
+            if blocked(detail.summary) or (
+                existing and any(round_rec.status in BUSY_STATES for round_rec in existing.rounds)
             ):
                 return launch_error("Session already has a running task.", busy=True)
             if existing and existing.session_id is None:
                 return launch_error("Session not found.")
 
-            workspace_dir = None
-            for raw_path in (detail.summary.project_dir, existing.workspace_dir if existing else None):
-                if not raw_path or not raw_path.strip():
-                    continue
-                with suppress(OSError, RuntimeError, ValueError):
-                    candidate = Path(raw_path).expanduser()
-                    if candidate.drive and str(candidate) == candidate.drive:
-                        candidate = Path(candidate.drive + os.sep)
-                    if candidate.is_dir():
-                        workspace_dir = candidate.resolve()
-                        break
-            if workspace_dir is None:
+            raw_path = detail.summary.execution_dir or (existing.workspace_dir if existing else detail.summary.project_dir)
+            try:
+                candidate = Path(raw_path or "").expanduser()
+                if not candidate.is_absolute() or not candidate.is_dir():
+                    return launch_error("Session workspace directory does not exist.")
+                workspace_dir = candidate.resolve(strict=True)
+                destination = workspace_dir
+                if existing and (existing.worktree_path or existing.isolation_mode == "worktree"):
+                    if not existing.worktree_path or not Path(existing.worktree_path).is_dir():
+                        return launch_error("原隔离工作树已移除。请核对项目后新建任务。")
+                    destination = Path(existing.worktree_path).resolve(strict=True)
+                if expected_workspace and Path(expected_workspace).expanduser().resolve() != destination:
+                    return launch_error("执行目录已变化，请刷新后核对。", busy=True)
+            except (OSError, RuntimeError, ValueError):
                 return launch_error("Session workspace directory does not exist.")
-
-            isolation_mode = (existing.isolation_mode if existing else detail.summary.isolation_mode) or "workspace-write"
+            prior_mode = detail.summary.isolation_mode or "read-only"
+            isolation_mode = mode or prior_mode
+            if isolation_mode != prior_mode:
+                if (existing and existing.worktree_path) or prior_mode == "worktree" or isolation_mode not in ("workspace-write", "read-only"):
+                    return launch_error("不能在续聊中切换隔离工作树。")
+                if isolation_mode == "workspace-write" and not confirm_write:
+                    return launch_error("请确认允许写入当前项目。")
             return launch_delegation(
                 workspace_dir=workspace_dir,
                 prompt=prompt,
                 isolation_mode=isolation_mode,
                 title=detail.summary.title,
-                previous_model=previous_model,
+                previous_model=previous_model, request_id=request_id, inherited_effort=inherited_effort,
                 snapshot=json.dumps([detail.rollout_path, detail.file_mtime_ns, detail.file_size])
                 if detail.rollout_path else "",
                 web_search=web_search,
@@ -970,11 +1047,11 @@ def create_server(
         meta=APP_ONLY_META,
         structured_output=False,
     )
-    def review_cancel_delegation(
+    async def review_cancel_delegation(
         session_id: str | None = None,
         run_id: str | None = None,
     ) -> types.CallToolResult:
-        res = cancel_delegation(
+        res = await asyncio.to_thread(cancel_delegation,
             delegation_store,
             session_id=session_id,
             run_id=run_id,
@@ -1011,122 +1088,7 @@ def create_server(
             structured_content=data,
         )
 
-    @mcp.tool(
-        name="review_set_routing_mode",
-        title="Set model routing policy",
-        description="App-only tool: persist the model routing mode (silent_low_cost, ask, silent_best).",
-        meta=APP_ONLY_META,
-        structured_output=False,
-    )
-    def review_set_routing_mode(routing_mode: str) -> types.CallToolResult:
-        saved = save_routing_mode(
-            routing_mode,
-            data_dir=resolved_data_dir,
-            extra_efforts=_catalog_efforts(),
-        )
-        return types.CallToolResult(
-            content=[types.TextContent(type="text", text=ROUTING_MODE_LABELS[saved])],
-            structured_content={
-                "routing_mode": saved,
-                "routing_mode_label": ROUTING_MODE_LABELS[saved],
-            },
-        )
-
-    @mcp.tool(
-        name="review_set_ui_locale",
-        title="Set Codex Review UI language",
-        description="App-only tool: persist UI language preference (auto, zh-CN, zh-TW, en, ja).",
-        meta=APP_ONLY_META,
-        structured_output=False,
-    )
-    def review_set_ui_locale(ui_locale: str) -> types.CallToolResult:
-        saved = save_ui_locale(
-            ui_locale,
-            data_dir=resolved_data_dir,
-            extra_efforts=_catalog_efforts(),
-        )
-        return types.CallToolResult(
-            content=[types.TextContent(type="text", text=saved)],
-            structured_content={"ui_locale": saved},
-        )
-
-    def _settings_payload(settings: ReviewSettings) -> dict[str, Any]:
-        catalog, _ = _get_cached_catalog()
-        return {
-            **settings.to_dict(),
-            "available_models": catalog,
-        }
-
-    def settings_result(settings: ReviewSettings) -> types.CallToolResult:
-        return types.CallToolResult(
-            content=[types.TextContent(type="text", text="Codex Review settings")],
-            structured_content=_settings_payload(settings),
-        )
-
-    @mcp.tool(
-        name="review_get_settings",
-        title="Get Codex Review settings",
-        meta=APP_ONLY_META,
-        structured_output=False,
-    )
-    def review_get_settings(refresh_models: bool = False) -> types.CallToolResult:
-        if refresh_models:
-            _get_cached_catalog(force=True)
-        return settings_result(load_settings(resolved_data_dir, extra_efforts=_catalog_efforts()))
-
-    @mcp.tool(
-        name="review_update_settings",
-        title="Update Codex Review settings",
-        description=(
-            "Update the supplied settings. Pass an empty model name to restore its default, "
-            "or an empty reasoning effort or 'auto' to restore policy selection."
-        ),
-        meta=APP_ONLY_META,
-        structured_output=False,
-    )
-    def review_update_settings(
-        routing_mode: str | None = None,
-        ui_locale: str | None = None,
-        default_model: str | None = None,
-        escalation_model: str | None = None,
-        escalation_effort: str | None = None,
-        quota_guardrail_enabled: bool | None = None,
-        quota_guardrail_threshold_pct: int | None = None,
-        reasoning_effort: str | None = None,
-        quota_warn_5h: int | None = None,
-        quota_warn_7d: int | None = None,
-        quota_guard_7d: int | None = None,
-        weekly_guardrail: bool | None = None,
-        desktop_sync_enabled: bool | None = None,
-        sync_codex_desktop_sqlite: bool | None = None,
-    ) -> types.CallToolResult:
-        extra_efforts = _catalog_efforts()
-        updates = {
-            "routing_mode": routing_mode,
-            "ui_locale": ui_locale,
-            "default_model": default_model,
-            "escalation_model": escalation_model,
-            "escalation_effort": escalation_effort,
-            "quota_guardrail_enabled": quota_guardrail_enabled,
-            "quota_guardrail_threshold_pct": quota_guardrail_threshold_pct,
-            "reasoning_effort": reasoning_effort,
-            "quota_warn_5h": quota_warn_5h,
-            "quota_warn_7d": quota_warn_7d,
-            "quota_guard_7d": quota_guard_7d,
-            "weekly_guardrail": weekly_guardrail,
-            "desktop_sync_enabled": desktop_sync_enabled,
-            "sync_codex_desktop_sqlite": sync_codex_desktop_sqlite,
-        }
-        fields = {name: value for name, value in updates.items() if value is not None}
-        try:
-            settings = (
-                save_settings(resolved_data_dir, extra_efforts=extra_efforts, **fields)
-                if fields
-                else load_settings(resolved_data_dir, extra_efforts=extra_efforts)
-            )
-        except ValueError as exc:
-            raise ToolError(str(exc)) from exc
-        return settings_result(settings)
+    _settings_payload = register_settings(mcp, resolved_data_dir, _get_cached_catalog, _catalog_efforts, APP_ONLY_META)
 
     organizer = Organizer(store.sessions_dir.parent, delegation_store)
 
@@ -1159,13 +1121,13 @@ def create_server(
     @mcp.tool(
         name="review_prune_worktrees",
         title="Prune idle Codex Review worktrees",
-        description="Remove idle delegation worktrees and their uncommitted files. Running delegations are skipped.",
+        description="Preview managed worktrees, or remove selected clean, merged worktrees.",
         meta=APP_ONLY_META,
         structured_output=False,
     )
-    def review_prune_worktrees() -> types.CallToolResult:
-        with followup_lock:
-            result = prune_idle_worktrees(delegation_store)
+    def review_prune_worktrees(paths: list[str] | None = None) -> types.CallToolResult:
+        with followup_lock, reservation(resolved_data_dir):
+            result = prune_idle_worktrees(delegation_store, preview=paths is None, paths=paths)
             _invalidate_list_cache()
         return types.CallToolResult(
             content=[types.TextContent(type="text", text=f"Removed {len(result['removed'])} worktrees")],
@@ -1198,7 +1160,9 @@ def create_server(
         structured_output=False,
     )
     def review_remove_worktree(session_id: str) -> types.CallToolResult:
-        with followup_lock:
+        with followup_lock, reservation(resolved_data_dir):
+            if _is_session_running(session_id.strip()):
+                return response({"removed":False, "error":"会话仍在执行或状态待确认。"})
             result = remove_session_worktree(delegation_store, session_id.strip())
             _invalidate_list_cache()
         return types.CallToolResult(
@@ -1208,10 +1172,10 @@ def create_server(
 
     def _is_session_running(session_id: str) -> bool:
         rec = delegation_store._find_record(session_id, verify_liveness=True)
-        if rec is not None and any(rnd.status == "running" for rnd in rec.rounds):
+        if rec is not None and any(rnd.status in BUSY_STATES for rnd in rec.rounds):
             return True
         detail, _ = store.get_session_detail(session_id)
-        if detail is not None and (detail.summary.status == "running" or detail.summary.active_run_id):
+        if detail is not None and (blocked(detail.summary) or detail.cursor != detail.file_size):
             return True
         return False
 
@@ -1228,7 +1192,7 @@ def create_server(
         if not sid:
             raise ToolError("session_id is required.")
         codex_home = store.sessions_dir.parent
-        with followup_lock:
+        with followup_lock, reservation(resolved_data_dir):
             if want_archived and _is_session_running(sid):
                 payload = {
                     "ok": False,
@@ -1317,12 +1281,12 @@ def create_server(
         meta=APP_ONLY_META,
         structured_output=False,
     )
-    def review_delete_session(session_id: str) -> types.CallToolResult:
+    def review_delete_session(session_id: str, remove_worktree: bool = False, remove_outputs: bool = False) -> types.CallToolResult:
         sid = session_id.strip()
         if not sid:
             raise ToolError("session_id is required.")
         codex_home = store.sessions_dir.parent
-        with followup_lock:
+        with followup_lock, reservation(resolved_data_dir):
             if _is_session_running(sid):
                 payload = {
                     "ok": False,
@@ -1367,7 +1331,7 @@ def create_server(
 
             if rec is not None:
                 try:
-                    del_res = delegation_store.delete_record(sid)
+                    del_res = delegation_store.delete_record(sid, remove_worktree=remove_worktree, remove_outputs=remove_outputs)
                 except ValueError as exc:
                     err = str(exc)
                     payload = {
@@ -1433,7 +1397,7 @@ def create_server(
             raise ToolError("Invalid action. Choose from preview, archive, delete.")
 
         codex_home = store.sessions_dir.parent
-        with followup_lock:
+        with followup_lock, reservation(resolved_data_dir):
             selected = {s.strip() for s in session_ids if s.strip()} if session_ids is not None and mode != "preview" else None
             # Older clients without an explicit selection retain the original 200-row boundary.
             candidates = store.find_invalid_sessions(

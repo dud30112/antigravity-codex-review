@@ -171,6 +171,15 @@ export function TurnView({
         </div>
       )}
 
+      {([['workspace_changes',locale.startsWith('zh')?'同期其他变化':'Other changes during this run'],
+        ['preexisting_changes',locale.startsWith('zh')?'任务前已有修改':'Existing changes']] as const).map(([key,label])=>{
+          const files=turn[key];
+          if(!files?.length)return null;
+          return <details key={key} class="change-origin">
+            <summary>{label} · {files.length}</summary>
+            {files.map(file=><button class="file-chip" key={file} onClick={()=>onOpenFile(resolveFile(file))}>{file}</button>)}
+          </details>;
+        })}
       {combinedFinal && !turn.preview_only && (
         <div class="turn-actions">
           <button type="button" class="btn-ghost btn-xs" onClick={() => onCopy(combinedFinal)}>

@@ -1,6 +1,14 @@
 import { RouteHint } from './components/RouteHint';
 import { projectKey, projectPrefs, rememberProject } from './projects';
-import { draft } from './drafts';
+import { draft, clearDrafts, migrateDrafts, needsReview } from './drafts';
+import { useMatches } from './useMatches';
+import { DraftNotice, forgetConflict, useDraft } from './useDraft';
+import { useActivity, useListPolling } from './useActivity';
+import { requestId, dispatch, dispatchError } from './dispatch';
+import { NewSessionDialog, type NewTask } from './components/NewSessionDialog';
+import { DeleteSessionDialog } from './components/DeleteSessionDialog';
+import { WorkspaceReminder } from './components/WorkspaceReminder';
+import './review36.css';
 import { effortLabel, effortsFor } from './components/ModelPicker';
 import { Quota } from './components/Quota';
 import { SessionList } from './components/SessionList';
@@ -122,16 +130,7 @@ export function App() {
   const listBusy = useRef(false);
   const [listError, setListError] = useState(false);
   const [detailError, setDetailError] = useState(false);
-  const [finished, setFinished] = useState(0);
-  const activeIds = useRef(new Set<string>());
-  const [globalRunning,setGlobalRunning]=useState(0);
-  const syncActivity=useCallback((ids?:string[])=>{
-    if (!ids) return;
-    const next=new Set(ids);
-    if ([...activeIds.current].some(id=>!next.has(id))) setFinished(n=>n+1);
-    activeIds.current=next;
-    setGlobalRunning(next.size);
-  },[]);
+  const [panel] = useState(requestId);
 
   // Filters
   const [query, setQuery] = useState('');
@@ -139,6 +138,7 @@ export function App() {
   const [prefs,setPrefs]=useState(projectPrefs);
   const [source,setSource]=useState('');
   const [bodySearch,setBodySearch]=useState(false);
+  const [targetRound,setTargetRound]=useState(0);
   const [aliasInput,setAliasInput]=useState<string|null>(null);
   const [projectFilter, setProjectFilter] = useState('');
   const [loadingList, setLoadingList] = useState(false);
@@ -154,29 +154,37 @@ export function App() {
   const [paging, setPaging] = useState(false);
   const [lastSync, setLastSync] = useState('');
   const cursorRef = useRef<number>(0);
-  const [pendingText,setPendingText]=useState('');
-  const [reviewNeeded,setReviewNeeded]=useState(false);
+  const record = useDraft(selectedId || '');
+  const pending = useDraft(selectedId || '', true);
+  const prompt = record.data.text;
+  const pendingText = pending.data.text;
+  const reviewNeeded = needsReview(record.data, metaTsRef.current);
+  const selectedMode = detail?.summary.isolation_mode || 'read-only';
+  const [access, setAccess] = useState<{mode:IsolationMode;dir:string} | null>(null);
+  const [writeConfirm, setWriteConfirm] = useState<string | null>(null);
+  const [busyWorkspace, setBusyWorkspace] = useState('');
+  const executionDir = detail?.summary.worktree_path || detail?.summary.execution_dir || detail?.summary.project_dir || '';
+  const requestedMode = access?.dir === executionDir ? access.mode : null;
+  const mode = selectedMode === 'worktree' ? selectedMode : requestedMode || selectedMode;
+  const { finished, activeIds, globalRunning, syncActivity, isSelectedRunning, hasAnyRunning,
+    notices, title: noticeTitle, dismiss } = useActivity(sessions, detail?.summary);
   const needsSnapshot=useRef(true);
   const loadingRef=useRef(false);
-  const requestId=useRef(0);
   const sendingRef=useRef(false);
-  const restoreDraft=useCallback((id:string)=>{
+  const restoreComposer=useCallback(()=>{
     setSelectedModel('@last');
     setSelectedEffort('@last');
+    setWebSearch(false);
+    setAccess(null);
+    setBusyWorkspace('');
+    setWriteConfirm(null);
     setUnread(false);
-    setPrompt(draft(id).read());
-    setPendingText(draft(id,true).read());
-    setReviewNeeded(false);
   },[]);
-  const promptRef = useRef('');
   const hostInitReceivedRef = useRef(false);
   const userSelectedRef = useRef(false);
 
   // Composer state
-  const [prompt, setPrompt] = useState('');
-  promptRef.current = prompt;
   const [selectedModel, setSelectedModel] = useState('@last');
-  const [tier,setTier]=useState('standard');
   const [simple,setSimple]=useState(false);
   const [foldEpoch,setFoldEpoch]=useState(0);
   const [unread,setUnread]=useState(false);
@@ -203,15 +211,10 @@ export function App() {
   const [cleanupLoading, setCleanupLoading] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
-  // New Review modal (independent controls!)
-  const [showNewSession, setShowNewSession] = useState(false);
-  const [newWs, setNewWs] = useState('');
-  const [newTitle, setNewTitle] = useState('');
-  const [newPrompt, setNewPrompt] = useState('');
-  const [newMode, setNewMode] = useState<IsolationMode>('read-only');
-  const [newModel, setNewModel] = useState('');
-  const [newEffort, setNewEffort] = useState('auto');
-  const [newWebSearch, setNewWebSearch] = useState(false);
+  const [newTask,setNewTask] = useState<NewTask | null>(null);
+  function openNew() {
+    setNewTask({workspace:projectFilter || detail?.summary.project_dir || preferred});
+  }
 
   const [showNewProject, setShowNewProject] = useState(false);
   const [newProjectPath, setNewProjectPath] = useState('');
@@ -226,6 +229,12 @@ export function App() {
   }, []);
 
   const locale = resolveLocale(settings?.ui_locale);
+  const zh = locale.startsWith('zh');
+  const matches = useMatches(detail, metaTsRef.current, query, bodySearch, targetRound, zh, showToast, foldEpoch);
+  const draftContext = () => ({
+    revision: metaTsRef.current, round: detail?.summary.round_count, savedAt: Date.now(),
+  });
+  const newRounds = Math.max(0, (detail?.summary.round_count || 0) - (record.data.round ?? Infinity));
 
   const copyText = useCallback(
     async (text: string) => {
@@ -252,10 +261,7 @@ export function App() {
       saveSet('pins', ids);
       return ids;
     });
-    for (const pending of [false,true]) {
-      const from=draft(oldId,pending), to=draft(newId,pending);
-      if (from.read() && !to.read()) { to.write(from.read()); from.write(''); }
-    }
+    migrateDrafts(oldId, newId);
     if (selectedIdRef.current === oldId) {
       selectedIdRef.current = newId;
       setSelectedId(newId);
@@ -274,7 +280,7 @@ export function App() {
     setSessions(dedupeSessions(p.sessions ?? []));
     setProjects(p.projects ?? []);
     setHasMore(Boolean(p.has_more));
-    syncActivity(p.running_ids);
+    syncActivity(p.running_ids, p.sessions);
     setArchivedCount(p.archived_count ?? 0);
     if (p.settings) setSettings(p.settings);
     setQuota(p.quota ?? null);
@@ -308,7 +314,7 @@ export function App() {
         let pins: SessionSummary[] = [];
         do {
           res = await mcpBridge.callTool<BootstrapPayload>('review_list_sessions', {
-            query: q, limit: Math.min(200, target - rows.length), offset: offset + rows.length,
+            query: q, query_token: panel + ':' + seq, limit: Math.min(200, target - rows.length), offset: offset + rows.length,
             archived: arch, project_dir: proj, status,
             pinned_ids: !offset && !rows.length ? Array.from(pinned) : [],
           });
@@ -320,7 +326,7 @@ export function App() {
         setSessions(prev => dedupeSessions([...(opts?.append ? prev : []), ...rows, ...pins]));
         if (!arch && res.projects) setProjects(res.projects);
         setHasMore(Boolean(res.has_more));
-        syncActivity(res.running_ids);
+        syncActivity(res.running_ids, res.sessions);
         setArchivedCount(res.archived_count ?? 0);
         setListError(false);
       } catch (err) {
@@ -362,12 +368,12 @@ export function App() {
           if (canonical && canonical !== sid) {
             migrateSessionId(sid, canonical);
           }
-          if (silent && promptRef.current && metaTsRef.current && res.meta_ts !== metaTsRef.current) setReviewNeeded(true);
           needsSnapshot.current=false;
           if (!silent && res.detail.summary.project_dir) setPrefs(rememberProject(res.detail.summary.project_dir));
           setDetail(res.detail);
           setLastSync(new Date().toLocaleTimeString());
-          setSessions(rows => rows.map(row => row.session_id === canonical ? res.detail!.summary : row));
+          setSessions(rows => rows.map(row => row.session_id === canonical ?
+            {...res.detail!.summary, match_round: row.match_round} : row));
           if (!silent && (positions.current.has(sid) || res.detail.summary.round_count > PAGE)) requestAnimationFrame(() => {
             const box = document.querySelector('.turns-scroll');
             if (box && selectedIdRef.current === canonical) box.scrollTop = positions.current.get(sid)?.top ?? box.scrollHeight;
@@ -399,6 +405,7 @@ export function App() {
       offset=res.next;
     } while(offset);
     const expanded:TurnDetail=JSON.parse(text);
+    if (turn === matches.extra) { matches.expandExtra(expanded); return expanded; }
     setDetail(prev=>prev && prev.summary.session_id===id ?
       {...prev,turns:prev.turns.map(item=>item===turn?expanded:item)} : prev);
     return expanded;
@@ -434,11 +441,12 @@ export function App() {
   };
 
   const selectSession = useCallback(
-    (sid: string, fromUser = true) => {
+    (sid: string, fromUser = true, matchRound = 0) => {
+      setTargetRound(matchRound);
       if (fromUser) userSelectedRef.current = true;
       selectedIdRef.current = sid;
       setSelectedId(sid);
-      restoreDraft(sid);
+      restoreComposer();
       // Reset old detail/cursor/diff immediately so stale data can never be operated on (fixes C3)
       setDetail(null);
       setDiffData(null);
@@ -448,8 +456,31 @@ export function App() {
       setDrawerOpen(false);
       void loadDetail(sid);
     },
-    [loadDetail, restoreDraft]
+    [loadDetail, restoreComposer]
   );
+
+  function closeSelection() {
+    detailReqSeqRef.current++;
+    selectedIdRef.current = null;
+    setSelectedId(null);
+    loadingRef.current = false;
+    needsSnapshot.current = true;
+    setDetail(null); setDiffData(null);
+    setLoadingDetail(false); setDetailError(false);
+    setWriteConfirm(null);
+  }
+  function changeProject(dir: string) {
+    if (dir && (!detail || projectKey(dir) !== projectKey(detail.summary.project_dir))) {
+      closeSelection();
+    }
+    setProjectFilter(dir);
+  }
+  function locate(id: string) {
+    setProjectFilter(''); setFilterMode('all'); setQuery(''); setSource('');
+    setBodySearch(false);
+    selectSession(id);
+    dismiss(id);
+  }
 
   // Connect to Antigravity MCP App host once (0-RTT first paint with race guard!)
   useEffect(() => {
@@ -480,14 +511,14 @@ export function App() {
           setDiffData(null);
           setDetailError(false);
           setLoadingDetail(false);
-          setPrompt('');
+
           metaTsRef.current = '';
           cursorRef.current = 0;
         }
         if (targetSid) {
           selectedIdRef.current = targetSid;
           setSelectedId(targetSid);
-          restoreDraft(targetSid);
+          restoreComposer();
           void loadDetail(targetSid);
         }
       }
@@ -507,7 +538,7 @@ export function App() {
               const sid = res.sessions[0].session_id;
               selectedIdRef.current = sid;
               setSelectedId(sid);
-              restoreDraft(sid);
+              restoreComposer();
               void loadDetail(sid);
             }
           } catch {
@@ -529,6 +560,7 @@ export function App() {
   }, [ready, pinned]);
 
   useEffect(()=>setAliasInput(null),[projectFilter]);
+  useEffect(()=>setTargetRound(0), [query,bodySearch]);
   // Debounced server-side search & filter refresh
   const searchMounted = useRef(false);
   useEffect(() => {
@@ -550,13 +582,6 @@ export function App() {
   }, [source,bodySearch,query, filterMode, projectFilter]);
 
   // Adaptive single-flight polling (fixes M4)
-  const isSelectedRunning =
-    detail?.summary.status === 'running' || Boolean(detail?.summary.active_run_id);
-  const hasAnyRunning = useMemo(
-    () => globalRunning>0 || isSelectedRunning || sessions.some((s) => s.status === 'running' || Boolean(s.active_run_id)),
-    [globalRunning,isSelectedRunning, sessions]
-  );
-
   useEffect(() => {
     let active = true;
     let timer: number | null = null;
@@ -616,14 +641,14 @@ export function App() {
                   if (box.scrollHeight-box.scrollTop-box.clientHeight>60) setUnread(true);
                   else requestAnimationFrame(()=>{if(selectedIdRef.current===curSid) box.scrollTop=box.scrollHeight});
                 }
-                if (promptRef.current.trim() && res.delta.updated_turns.length) setReviewNeeded(true);
                 metaTsRef.current = res.meta_ts || metaTsRef.current;
                 cursorRef.current = res.delta.cursor;
                 setDetail((prev) => (prev ? mergeDelta(prev, res.delta!) : prev));
                 if (res.delta.summary) {
                   const sum = res.delta.summary;
                   setSessions((prev) =>
-                    dedupeSessions(prev.map((s) => (s.session_id === sum.session_id || s.session_id === curSid ? sum : s)))
+                    dedupeSessions(prev.map((s) => (s.session_id === sum.session_id || s.session_id === curSid ?
+                      {...sum, match_round: s.match_round} : s)))
                   );
                 }
               }
@@ -662,49 +687,7 @@ export function App() {
     };
   }, [isSelectedRunning, hasAnyRunning, migrateSessionId]);
 
-  useEffect(() => {
-    if (!detail || sessions.some(row => row.session_id === detail.summary.session_id)) return;
-    if (isSelectedRunning) activeIds.current.add(detail.summary.session_id);
-    else if (activeIds.current.delete(detail.summary.session_id)) setFinished(n => n + 1);
-  }, [detail, isSelectedRunning, sessions]);
-
-  useEffect(() => {
-    let completed = false;
-    for (const row of sessions) {
-      const id = row.session_id;
-      if (row.status === 'running' || row.active_run_id) activeIds.current.add(id);
-      else if (activeIds.current.delete(id)) completed = true;
-    }
-    if (completed) setFinished(n => n + 1);
-  }, [sessions]);
-
-  // Independent list timer: slow detail calls cannot block background jobs.
-  useEffect(() => {
-    let stopped = false;
-    let busy = false;
-    let timer: number;
-    const interval = hasAnyRunning ? 5000 : 15000;
-    const schedule = (delay: number) => {
-      window.clearTimeout(timer);
-      if (!stopped && !document.hidden) timer = window.setTimeout(tick, delay);
-    };
-    const tick = async () => {
-      if (busy || stopped || document.hidden) return;
-      busy = true;
-      try { await loadSessions({ silent: true }); }
-      finally { busy = false; schedule(interval); }
-    };
-    const resume = () => schedule(120);
-    schedule(interval);
-    document.addEventListener('visibilitychange', resume);
-    window.addEventListener('focus', resume);
-    return () => {
-      stopped = true;
-      window.clearTimeout(timer);
-      document.removeEventListener('visibilitychange', resume);
-      window.removeEventListener('focus', resume);
-    };
-  }, [hasAnyRunning, loadSessions]);
+  useListPolling(hasAnyRunning, loadSessions);
 
   // Lazy-load Overview tab ONLY when user clicks Overview
   const loadOverview = useCallback(
@@ -749,75 +732,48 @@ export function App() {
     Boolean(selectedId) &&
     (detail!.summary.session_id === selectedId || detail!.summary.active_run_id === selectedId);
 
-  const handleSendFollowup = async () => {
-    if (pendingText || sendingRef.current || reviewNeeded || needsSnapshot.current || isSelectedRunning || !detailMatchesSelected || !detail || !prompt.trim() || sending) return;
-    const targetSid = detail.summary.session_id;
-    setSending(true);
-    const text = prompt.trim();
-    setPrompt('');
-    sendingRef.current=true;
-    const token=++requestId.current;
-    draft(targetSid,true).write(text);
-    draft(targetSid).write('');
-    setPendingText('');
-    try {
-      const res = await mcpBridge.callTool<{ started: boolean; error?: string }>('review_send_followup', {
-        session_id: targetSid,
-        expected_revision: metaTsRef.current,
-        prompt: text,
-        web_search: webSearch,
-        model: sendModel || undefined, previous_model:inherits,
-        reasoning_effort: sendDepth !== 'auto' ? sendDepth : undefined,
-      });
-      if (!res.started) throw new Error(res.error || 'Failed to send follow-up');
-      if (draft(targetSid,true).read()===text) draft(targetSid,true).write('');
-      if (selectedIdRef.current===targetSid) {
-        setPendingText('');
-        void loadDetail(targetSid,true);
-      }
-      void loadSessions({silent:true});
-    } catch (err) {
-      if (selectedIdRef.current===targetSid && token===requestId.current) {
-        setPendingText(text);
-        void loadDetail(targetSid,true);
-        showToast(String(err));
-      }
-    } finally {
-      sendingRef.current=false;
-      setSending(false);
-    }
-  };
+  const projectMismatch = !!(projectFilter && detail && projectKey(detail.summary.project_dir) !== projectKey(projectFilter));
+  const conflict = pending.conflict || record.conflict;
+  const blocked = !!pendingText || conflict || reviewNeeded || needsSnapshot.current || projectMismatch ||
+    !detailMatchesSelected || sending || isSelectedRunning || !prompt.trim();
 
-  const handleCreateSession = async () => {
-    if (!newWs.trim() || !newPrompt.trim()) return;
+  const handleSendFollowup = async () => {
+    if (blocked || !detail || sendingRef.current || !record.check() || !pending.check()) return;
+    const targetSid = detail.summary.session_id;
+    if (selectedIdRef.current !== targetSid) return;
+    const text = prompt.trim();
+    const id = record.data.requestId || requestId();
+    const original = record.data;
+    sendingRef.current = true;
+    setBusyWorkspace('');
     setSending(true);
+    pending.save({ ...original, text, requestId: id });
+    record.clear();
     try {
-      const res = await mcpBridge.callTool<{ started: boolean; run_id?: string; error?: string }>(
-        'review_create_session',
-        {
-          workspace_dir: newWs.trim(),
-          prompt: newPrompt.trim(),
-          title: newTitle.trim(),
-          mode: newMode, task_tier:tier,
-          web_search: newWebSearch,
-          model: newModel || undefined,
-          reasoning_effort: newEffort !== 'auto' ? newEffort : undefined,
+      const res = await dispatch(mcpBridge, 'review_send_followup', {
+        session_id: targetSid, expected_revision: metaTsRef.current, expected_workspace: executionDir,
+        mode, confirm_write: requestedMode === 'workspace-write',
+        prompt: text, web_search: webSearch, model: sendModel || undefined,
+        previous_model: inherits, inherited_effort: selectedEffort === '@last' && sendDepth !== 'auto',
+        reasoning_effort: sendDepth !== 'auto' ? sendDepth : undefined,
+      }, id);
+      if (res.started) {
+        if (draft(targetSid, true).get().requestId === id) pending.clear();
+        if (res.warning) showToast(res.warning);
+        void loadSessions({silent: true});
+      } else {
+        if (!res.uncertain && draft(targetSid, true).get().requestId === id) {
+          pending.save({...original, text, requestId:undefined});
         }
-      );
-      if (!res.started) {
-        showToast(res.error || 'Failed to start session');
-        return;
+        if (res.workspace_busy && selectedIdRef.current === targetSid) setBusyWorkspace(executionDir);
+        else showToast(dispatchError(res, zh));
       }
-      setShowNewSession(false);
-      setNewPrompt('');
-      setNewTitle('');
-      await loadSessions({ offset: 0, append: false });
-      if (res.run_id) {
-        selectSession(res.run_id, true);
+      if (selectedIdRef.current === targetSid) {
+        if (res.started) setAccess(null);
+        void loadDetail(targetSid, true);
       }
-    } catch (err) {
-      showToast(String(err));
     } finally {
+      sendingRef.current = false;
       setSending(false);
     }
   };
@@ -827,7 +783,7 @@ export function App() {
     const sid = detail.summary.session_id;
     try {
       const res = await mcpBridge.callTool<{ message?: string }>('review_cancel_delegation', {
-        session_id: sid,
+        session_id: sid, run_id: detail.summary.active_run_id || undefined,
       });
       showToast(res.message || 'Cancelled');
       void loadDetail(sid, true);
@@ -857,16 +813,29 @@ export function App() {
     }
   };
 
-  const handleDeleteConfirmed = async (sid: string) => {
+  const purgeLocal = (ids: string[]) => {
+    for (const id of ids) {
+      clearDrafts(id);
+      forgetConflict(id);
+      positions.current.delete(id);
+      activeIds.current.delete(id);
+      dismiss(id);
+    }
+    setPinned(prev => {
+      const next = new Set(prev);
+      ids.forEach(id => next.delete(id));
+      saveSet('pins', next);
+      return next;
+    });
+  };
+  const handleDeleteConfirmed = async (sid: string, removeWorktree: boolean, removeOutputs: boolean) => {
     setSessions((prev) => prev.filter((s) => s.session_id !== sid));
     try {
       const res = await mcpBridge.callTool<{ ok: boolean; error?: string; warning?: string }>(
         'review_delete_session',
-        { session_id: sid }
+        { session_id: sid, remove_worktree: removeWorktree, remove_outputs: removeOutputs }
       );
-      if (res.ok) {
-        draft(sid).write(''); draft(sid,true).write(''); positions.current.delete(sid);
-      }
+      if (res.ok) purgeLocal([sid]);
       if (!res.ok) showToast(res.error || 'Delete failed');
       else if (res.warning) showToast(res.warning);
       await loadSessions();
@@ -907,13 +876,39 @@ export function App() {
         'review_remove_worktree',
         { session_id: sid }
       );
-      showToast(res.removed ? 'Worktree removed' : res.error || 'Failed');
+      if (!res.removed) {
+        showToast((zh ? '工作树已保留' : 'Worktree retained') + (res.error ? ' · ' + res.error : ''));
+        return;
+      }
+      showToast(zh ? '工作树已移除' : 'Worktree removed');
       setShowDiff(false);
       void loadDetail(sid, true);
     } catch (err) {
       showToast(String(err));
     }
   };
+
+  async function syncProject(sid: string) {
+    try {
+      const res = await mcpBridge.callTool<{ok:boolean;error?:string;warning?:string}>(
+        'review_sync_project', {session_id:sid}
+      );
+      showToast(res.error || res.warning || (res.ok ? (zh?'项目已同步':'Project synced') : (zh?'同步失败':'Sync failed')));
+      if (res.ok) void loadSessions({silent:true});
+    } catch(err) { showToast(String(err)); }
+  }
+  async function lastPrompt(replay: boolean) {
+    if (!detail) return;
+    const sid = detail.summary.session_id;
+    const item = [...detail.turns].reverse().find(turn => turn.prompt.trim());
+    if (!item) return;
+    try {
+      const full = item.preview_only ? await expandTurn(item) : item;
+      if (selectedIdRef.current !== sid) return;
+      if (replay) setNewTask({workspace: detail.summary.project_dir, replay:full.prompt});
+      else void copyText(full.prompt);
+    } catch(err) { showToast(String(err)); }
+  }
 
   const handleOpenDoctor = async () => {
     setShowDoctor(true);
@@ -953,6 +948,8 @@ export function App() {
         const result = await mcpBridge.callTool<CleanupPayload>('review_cleanup_invalid_sessions', {
           action, session_ids: sessionIds.slice(i, i + 25),
         });
+        if (action === 'delete') purgeLocal(result.processed);
+        if (selectedIdRef.current && result.processed.includes(selectedIdRef.current)) closeSelection();
         data.processed.push(...result.processed);
         data.errors.push(...result.errors);
         data.skipped.push(...result.skipped);
@@ -960,7 +957,11 @@ export function App() {
         const remaining = cleanupData.sessions.filter(s => !done.has(s.session_id));
         setCleanupData({ ...data, sessions: remaining, count: remaining.length });
       }
-      const summary = `${action}: ${data.processed.length}${data.skipped.length ? `, skipped ${data.skipped.length}` : ''}${data.errors.length ? `, errors ${data.errors.length}` : ''}`;
+      const summary = [
+        (zh ? (action==='delete'?'已删除':'已归档') : action)+' '+data.processed.length,
+        data.skipped.length && (zh?'跳过 ':'skipped ')+data.skipped.length,
+        data.errors.length && (zh?'失败 ':'errors ')+data.errors.length
+      ].filter(Boolean).join(' · ');
       showToast(summary);
       void loadSessions();
     } catch (err) {
@@ -979,7 +980,7 @@ export function App() {
       if (!res.created) showToast(res.error || 'Failed');
       else {
         setShowNewProject(false);
-        setProjectFilter(res.project_dir || newProjectPath.trim());
+        changeProject(res.project_dir || newProjectPath.trim());
         setNewProjectPath('');
         void loadSessions();
       }
@@ -1069,10 +1070,7 @@ export function App() {
             <button
               type="button"
               class="btn-primary btn-xs"
-              onClick={() => {
-                if (!newPrompt.trim()) setNewWs(projectFilter || preferred || detail?.summary.project_dir || newWs);
-                setShowNewSession(true);
-              }}
+              onClick={openNew}
             >
               <IconPlus /> <span class="hide-xs">{t(locale, 'newSession')}</span>
             </button>
@@ -1100,6 +1098,14 @@ export function App() {
 
       {(listError || detailError) && <div class="sync-banner">{[listError && t(locale,'listLabel'), detailError && t(locale,'detailLabel')].filter(Boolean).join(' / ')} · {t(locale, 'syncRetry')}</div>}
 
+      {notices.length > 0 && <div class="review-notice" role="status">
+        <button class="btn-ghost truncate" onClick={() => locate(notices[0])}>
+          {zh ? '任务已结束' : 'Task finished'} · {noticeTitle(notices[0])}
+        </button>
+        {notices.length > 1 && <small>+{notices.length - 1}</small>}
+        <button class="btn-ghost" aria-label={t(locale,'close')} onClick={() => dismiss(notices[0])}>×</button>
+      </div>}
+
       {/* Body */}
       {tab === 'overview' ? (
         <main class="main-scroll">
@@ -1113,7 +1119,7 @@ export function App() {
               void loadOverview(dir);
             }}
             onRefresh={() => void loadOverview(overviewProject)}
-            onSelectSession={(sid) => selectSession(sid, true)}
+            onSelectSession={locate}
             onOpenFile={(p) => void handleOpenFile(p)}
           />
         </main>
@@ -1185,7 +1191,7 @@ export function App() {
                   class="select-sm full"
                   aria-label={t(locale, 'allProjects')}
                   value={projectFilter}
-                  onChange={(e) => setProjectFilter((e.target as HTMLSelectElement).value)}
+                  onChange={e => changeProject(e.currentTarget.value)}
                 >
                   <option value="">{t(locale, 'allProjects')}</option>
                   {visibleProjects.map(([dir, name]) => (
@@ -1197,7 +1203,7 @@ export function App() {
                 {projectFilter && <button class="btn-ghost btn-xs" onClick={()=>setAliasInput(prefs[projectKey(projectFilter)]?.alias||'')}>{t(locale,'alias')}</button>}
                 {(preferred || detail?.summary.project_dir) && <button class="btn-ghost btn-xs"
                   title={preferred || detail?.summary.project_dir}
-                  onClick={()=>setProjectFilter(projectFilter ? '' : preferred || detail?.summary.project_dir || '')}>
+                  onClick={()=>changeProject(projectFilter ? '' : preferred || detail?.summary.project_dir || '')}>
                   {t(locale,projectFilter?'clearLabel':'currentFolder')}
                 </button>}
                 <button
@@ -1224,7 +1230,7 @@ export function App() {
                 </div>
               ) : (
                 <SessionList prefs={prefs} sessions={sessions} pinned={pinned} order={order} selectedId={selectedId}
-                  locale={locale} select={id=>selectSession(id,true)} />
+                  locale={locale} select={id=>selectSession(id,true,sessions.find(row => row.session_id === id)?.match_round || 0)} />
               )}
 
               {hasMore && (
@@ -1261,7 +1267,7 @@ export function App() {
               <div class="detail-empty">
                 <IconSpark class="empty-ico" />
                 {selectedId && detailError ? <button class="btn-primary" onClick={()=>loadDetail(selectedId,false,true)}>{t(locale,'rebuild')}</button> : <p>{t(locale, 'selectSessionHint')}</p>}
-                <button type="button" class="btn-primary" onClick={() => setShowNewSession(true)}>
+                <button type="button" class="btn-primary" onClick={openNew}>
                   <IconPlus /> {t(locale, 'newSession')}
                 </button>
               </div>
@@ -1282,7 +1288,7 @@ export function App() {
                         )}
                       </div>
                       <div class="dh-meta muted small">
-                        <span>{activity(detail.summary)}</span>
+                        <span>{activity(detail.summary,Date.now(),locale)}</span>
                         <span>{fmtRelTime(detail.summary.updated_at,locale)}</span>
                         {detail.summary.task_started_at && <span>{t(locale,'startedLabel')} {new Date(detail.summary.task_started_at).toLocaleString()}</span>}
                         <span class="mono truncate">{detail.summary.project_name}</span>
@@ -1317,10 +1323,10 @@ export function App() {
                         <button
                           type="button"
                           class="btn-danger btn-xs"
-                          disabled={!detailMatchesSelected}
+                          disabled={!detailMatchesSelected || !detail.summary.active_run_id || detail.summary.activity === 'cancelling'}
                           onClick={handleCancelRun}
                         >
-                          <IconStop /> {t(locale, 'cancelRun')}
+                          <IconStop /> {detail.summary.activity === 'stop_failed' ? (zh ? '重试取消' : 'Retry stop') : detail.summary.active_run_id ? t(locale, 'cancelRun') : (zh ? '外部任务' : 'External task')}
                         </button>
                       ) : (
                         <>
@@ -1357,6 +1363,14 @@ export function App() {
                       ? t(locale,'staleIndex') : detail.path_source === 'scan' ? t(locale,'scanned') : 'Review'}
                       {' · '}{detail.candidate_count ?? 0} {locale.startsWith('zh') ? '个记录文件' : 'files'}
                       {' · '}{detailError ? t(locale,'syncRetry') : t(locale,'syncedAt') + ' ' + lastSync}</div>
+                    <div class="task-actions">
+                      <button class="btn-ghost btn-xs" onClick={() => lastPrompt(false)}>{zh?'复制提示词':'Copy prompt'}</button>
+                      <button class="btn-ghost btn-xs" onClick={() => lastPrompt(true)}>{zh?'重新发起':'Start again'}</button>
+                      <button class="btn-ghost btn-xs" disabled={!executionDir} onClick={() => handleOpenFile(executionDir)}>
+                        {zh?'打开工作目录':'Open workspace'}</button>
+                      <button class="btn-ghost btn-xs" disabled={isSelectedRunning || !detail.summary.project_dir}
+                        onClick={() => syncProject(detail.summary.session_id)}>{zh?'重新同步项目':'Sync project'}</button>
+                    </div>
                     <code>{detail.rollout_path}</code>
                     {detail.rollout_path && <button class="btn-ghost btn-xs" onClick={()=>{
                       const folder=detail.rollout_path!.replace(/[\\/][^\\/]+$/,'');
@@ -1367,6 +1381,7 @@ export function App() {
                   <ResultSummary locale={locale} detail={detail} copy={copyText} />
                   {/* Open Reading Turns Stream */}
                   <div class="reading-bar">
+                    {matches.nav}
                     <select class="select-xs" value="" onChange={e=>{
                       const n=e.currentTarget.value;
                       document.getElementById('round-'+n)?.scrollIntoView({block:'start'});
@@ -1388,9 +1403,10 @@ export function App() {
                     if(box.scrollHeight-box.scrollTop-box.clientHeight<40)setUnread(false);
                   }}>
                     <div class="turns-inner">
+                      {matches.extra && <small class="muted">{zh ? '历史命中单独显示' : 'Older match shown separately'}</small>}
                       {detail.turns[0]?.round_index > 1 && <button class="btn-ghost earlier" disabled={paging}
                         onClick={loadEarlier}>{t(locale, 'earlier')} · {detail.turns[0].round_index - 1}</button>}
-                      {detail.turns.map((turn) => (
+                      {matches.turns.map((turn) => (
                         <TurnView
                           key={turn.turn_id+":"+foldEpoch}
                           turn={turn}
@@ -1399,7 +1415,7 @@ export function App() {
                           baseDir={
                             turn.worktree_path ||
                             detail.summary.worktree_path ||
-                            detail.summary.project_dir
+                            detail.summary.execution_dir || detail.summary.project_dir
                           }
                           onOpenFile={handleOpenFile}
                           onSendToAgy={async (text) => {
@@ -1424,26 +1440,53 @@ export function App() {
                   {/* Sticky Follow-up Composer */}
                   {!detail.summary.archived && (
                     <div class="composer">
+                      <div class="target-bar">
+                        <span class="destination" title={executionDir}>{zh ? '执行目录' : 'Workspace'} · {executionDir}</span>
+                        {mode === 'worktree' ? <small>{t(locale,'modeWorktree')}</small> :
+                          <select class="select-xs" aria-label={zh?'续聊权限':'Follow-up access'}
+                            value={mode} disabled={sending || isSelectedRunning} onChange={e=>{
+                              const next = e.currentTarget.value as IsolationMode;
+                              if (mode === 'read-only' && next === 'workspace-write') {
+                                e.currentTarget.value = mode;
+                                setWriteConfirm(detail.summary.session_id);
+                              } else setAccess({mode:next,dir:executionDir});
+                            }}>
+                            <option value="read-only">{t(locale,'modeReadOnly')}</option>
+                            <option value="workspace-write">{t(locale,'modeWrite')}</option>
+                          </select>}
+                      </div>
+                      {projectMismatch && <div class="sync-banner">
+                        {zh?'会话不属于当前项目，发送已暂停':'Conversation is outside this project. Sending paused.'}
+                        <button class="btn-ghost" onClick={() => changeProject(detail.summary.project_dir)}>
+                          {zh?'切换到此项目':'Use this project'}</button>
+                      </div>}
                       <RouteHint locale={locale} settings={settings} model={sendModel} previous={inherits}
-                        fallback={selectedModel==='@last'&&!inherits} effort={sendDepth} mode={detail.summary.isolation_mode||'workspace-write'}/>
-                      {reviewNeeded && <div class="sync-banner">{t(locale,'newer')} <button class="btn-ghost" onClick={()=>setReviewNeeded(false)}>{t(locale,'reviewed')}</button></div>}
-                      {pendingText && !sending && <div class="sync-banner">
+                        fallback={selectedModel==='@last'&&!inherits} effort={sendDepth} inheritedEffort={selectedEffort==='@last' && sendDepth !== 'auto'} mode={mode}/>
+                      <DraftNotice locale={locale} record={record}/>
+                      <DraftNotice locale={locale} record={pending}/>
+                      {busyWorkspace && busyWorkspace === executionDir &&
+                        <WorkspaceReminder workspace={busyWorkspace} locale={locale}/>}
+                      {reviewNeeded && <div class="sync-banner">{t(locale,'newer')}{newRounds > 0 && (zh ? ` · 新增 ${newRounds} 轮` : ` · ${newRounds} new turn(s)`)} <button class="btn-ghost" disabled={conflict} onClick={()=>record.save({...record.data,...draftContext()})}>{t(locale,'reviewed')}</button></div>}
+                      {pendingText && !sending && !conflict && <div class="sync-banner">
                         <span class="truncate">{pendingText.slice(0,80)}</span>
                         <button class="btn-ghost" onClick={()=>{
                           const next=[prompt,pendingText].filter(Boolean).join('\n\n');
-                          draft(selectedId!).write(next); setPrompt(next);
-                          draft(selectedId!,true).write(''); setPendingText('');
+                          record.save({
+                            ...(reviewNeeded ? record.data : pending.data), text:next,
+                            requestId:prompt ? undefined : pending.data.requestId,
+                          });
+                          pending.clear();
                         }}>{t(locale,'recover')}</button>
-                        <button class="btn-ghost" onClick={()=>{draft(selectedId!,true).write('');setPendingText('')}}>×</button>
+                        <button class="btn-ghost" onClick={pending.clear}>×</button>
                       </div>}
                       <textarea
-                        rows={2}
+                        rows={2} disabled={record.conflict}
                         value={prompt}
                         placeholder={t(locale, 'composerPlaceholder')}
                         onInput={(e) => {
                           const val = (e.target as HTMLTextAreaElement).value;
-                          setPrompt(val);
-                          if (selectedIdRef.current) draft(selectedIdRef.current).write(val);
+                          if (selectedIdRef.current !== selectedId) return;
+                          record.save({...(prompt.trim() ? record.data : draftContext()), text:val, savedAt:Date.now(), requestId:undefined});
                         }}
                         onKeyDown={(e) => {
                           if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
@@ -1452,7 +1495,7 @@ export function App() {
                           }
                         }}
                       />
-                      {prompt && <button class="btn-ghost clear-draft" onClick={()=>{draft(selectedId!).write('');setPrompt('')}}>{t(locale,'clearDraft')}</button>}
+                      {prompt && <div class="target-bar"><small class="muted">{zh?'草稿':'Draft'} {record.data.savedAt && new Date(record.data.savedAt).toLocaleTimeString()}</small><button class="btn-ghost clear-draft" disabled={record.conflict} onClick={record.clear}>{t(locale,'clearDraft')}</button></div>}
                       <div class="composer-bar">
                         <div class="composer-opts">
                           <select
@@ -1496,7 +1539,7 @@ export function App() {
                         <button
                           type="button"
                           class="btn-primary btn-xs"
-                          disabled={!!pendingText || reviewNeeded || needsSnapshot.current || !detailMatchesSelected || sending || isSelectedRunning || !prompt.trim()}
+                          disabled={blocked}
                           onClick={() => void handleSendFollowup()}
                         >
                           <IconSend /> {t(locale, 'send')}
@@ -1527,14 +1570,27 @@ export function App() {
             setSettings(updated);
             showToast(t(locale, 'saved'));
           }}
-          onPruneWorktrees={async () => {
+          onPruneWorktrees={async (paths:string[]) => {
             const res = await mcpBridge.callTool<{
               removed?: string[];
               skipped_running?: string[];
+              protected?: string[];
               errors?: string[];
-            }>('review_prune_worktrees');
-            const errSuffix = res.errors?.length ? `, errors: ${res.errors.length}` : '';
-            showToast(`Removed ${res.removed?.length ?? 0} worktrees${errSuffix}`);
+            }>('review_prune_worktrees', {paths});
+            const retained = [...(res.skipped_running || []), ...(res.protected || [])];
+            const removed = res.removed?.length ?? 0;
+            const message = zh ? `已移除 ${removed} 个工作树` : `Removed ${removed} worktree(s)`;
+            if (removed) {
+              void loadSessions({silent:true});
+              if (selectedIdRef.current) void loadDetail(selectedIdRef.current,true);
+            }
+            if (retained.length || res.errors?.length) {
+              throw new Error([message,
+                retained.length && (zh ? '已保留 ' : 'Retained ') + retained.join(', '),
+                ...(res.errors || []),
+              ].filter(Boolean).join(' · '));
+            }
+            showToast(message);
           }}
           onClose={() => setShowSettings(false)}
         />
@@ -1571,144 +1627,36 @@ export function App() {
         />
       )}
 
+      {writeConfirm && writeConfirm === selectedId && (
+        <ConfirmModal locale={locale} danger={false}
+          title={zh ? '允许在工作目录写入？' : 'Allow workspace writes?'}
+          message={executionDir}
+          onCancel={() => setWriteConfirm(null)}
+          onConfirm={() => { setAccess({mode:'workspace-write',dir:executionDir}); setWriteConfirm(null); }}
+        />
+      )}
+
       {confirmDeleteId && (
-        <ConfirmModal
-          locale={locale}
-          title={t(locale, 'delete')}
-          message={t(locale, 'confirmDelete')}
+        <DeleteSessionDialog locale={locale} worktree={!!detail?.summary.worktree_path}
           onCancel={() => setConfirmDeleteId(null)}
-          onConfirm={async () => {
+          onConfirm={async (removeWorktree:boolean,removeOutputs:boolean) => {
             const sid = confirmDeleteId;
             setConfirmDeleteId(null);
-            await handleDeleteConfirmed(sid);
+            await handleDeleteConfirmed(sid,removeWorktree,removeOutputs);
           }}
         />
       )}
 
-      {showNewSession && (
-        <div class="modal-backdrop" onClick={() => setShowNewSession(false)}>
-          <div
-            class="modal-panel"
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="new-session-title"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div class="modal-head">
-              <h3 id="new-session-title">{t(locale, 'newSession')}</h3>
-              <button
-                type="button"
-                class="btn-icon"
-                aria-label={t(locale, 'close')}
-                onClick={() => setShowNewSession(false)}
-              >
-                <IconClose />
-              </button>
-            </div>
-            <div class="modal-body form-grid">
-              <label class="field">
-                <span>Workspace</span>
-                <input
-                  list="saved-projects"
-                  value={newWs}
-                  placeholder={t(locale, 'workspacePlaceholder')}
-                  onInput={(e) => setNewWs((e.target as HTMLInputElement).value)}
-                />
-                <datalist id="saved-projects">
-                  {visibleProjects.map(([dir, name]) => (
-                    <option key={dir} value={dir}>{name}</option>
-                  ))}
-                </datalist>
-              </label>
-              <label class="field">
-                <span>Title</span>
-                <input
-                  value={newTitle}
-                  placeholder={t(locale, 'titlePlaceholder')}
-                  onInput={(e) => setNewTitle((e.target as HTMLInputElement).value)}
-                />
-              </label>
-              <div class="filter-pills">
-                {(['read-only', 'worktree', 'workspace-write'] as IsolationMode[]).map((m) => (
-                  <button
-                    key={m}
-                    type="button"
-                    class={`pill ${newMode === m ? 'active' : ''}`}
-                    onClick={() => setNewMode(m)}
-                  >
-                    {m === 'read-only'
-                      ? t(locale, 'modeReadOnly')
-                      : m === 'worktree'
-                        ? t(locale, 'modeWorktree')
-                        : t(locale, 'modeWrite')}
-                  </button>
-                ))}
-              </div>
-              <RouteHint locale={locale} settings={settings} model={newModel} effort={newEffort} mode={newMode} tier={tier}
-                choose={(model,effort)=>{setNewModel(model);setNewEffort(effort)}}/>
-              <div class="composer-opts">
-                <select class="select-xs" value={tier} onChange={e=>setTier(e.currentTarget.value)}>
-                  {['light','standard','complex'].map((v,i)=><option value={v}>{locale.startsWith('zh')?['轻量','标准','复杂'][i]:v}</option>)}
-                </select>
-                <select
-                  class="select-xs"
-                  aria-label="Model"
-                  value={newModel}
-                  onChange={(e) => {
-                    setNewModel((e.target as HTMLSelectElement).value);
-                    setNewEffort('auto');
-                  }}
-                >
-                  <option value="">{t(locale, 'modelAuto')}</option>
-                  {modelOptions.map((m) => (
-                    <option key={m.slug} value={m.slug}>{m.display_name || m.slug}</option>
-                  ))}
-                </select>
-                <select
-                  class="select-xs"
-                  aria-label="Effort"
-                  value={newEffort}
-                  onChange={(e) => setNewEffort((e.target as HTMLSelectElement).value)}
-                >
-                  <option value="auto">{t(locale, 'effortAuto')}</option>
-                  {getEffortsForModel(newModel).map((eff) => (
-                    <option key={eff} value={eff}>{effortLabel(locale, eff)}</option>
-                  ))}
-                </select>
-                <button
-                  type="button"
-                  class={`pill pill-xs ${newWebSearch ? 'active' : ''}`}
-                  onClick={() => setNewWebSearch((v) => !v)}
-                >
-                  <IconGlobe /> {t(locale, 'webSearch')}
-                </button>
-              </div>
-              <label class="field">
-                <span>Prompt</span>
-                <textarea
-                  rows={5}
-                  value={newPrompt}
-                  placeholder={t(locale, 'newPromptPlaceholder')}
-                  onInput={(e) => setNewPrompt((e.target as HTMLTextAreaElement).value)}
-                />
-              </label>
-            </div>
-            <div class="modal-foot">
-              <button type="button" class="btn-ghost" onClick={() => setShowNewSession(false)}>
-                {t(locale, 'cancel')}
-              </button>
-              <button
-                type="button"
-                class="btn-primary"
-                disabled={sending || !newWs.trim() || !newPrompt.trim()}
-                onClick={() => void handleCreateSession()}
-              >
-                <IconSend /> {t(locale, 'startReview')}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      {newTask && <NewSessionDialog locale={locale} task={newTask} modelOptions={modelOptions}
+        visibleProjects={visibleProjects} settings={settings} onClose={() => setNewTask(null)}
+        onStarted={(id, dir, warning) => {
+          setNewTask(null);
+          setQuery(''); setFilterMode('all'); setSource('');
+          changeProject(dir);
+          if (id) selectSession(id);
+          if (warning) showToast(warning);
+          void loadSessions({ q:'', status:'', archived:false, projectDir:dir });
+        }} />}
 
       {showNewProject && (
         <div class="modal-backdrop" onClick={() => setShowNewProject(false)}>

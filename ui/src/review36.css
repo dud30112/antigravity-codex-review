@@ -1,0 +1,32 @@
+.target-bar, .draft-conflict, .review-notice, .task-actions, .match-nav {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  min-width: 0;
+}
+.target-bar .destination {
+  flex: 1 1 125px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  max-height: 3.5em;
+  overflow: auto;
+  user-select: text;
+  color: var(--fg-1);
+}
+.target-bar .select-xs { max-width: 100%; }
+.draft-warning { color: var(--warn); }
+.review-notice {
+  justify-content: center;
+  border-bottom: 1px solid var(--bd-0);
+  padding: 2px 8px;
+  background: var(--accent-bg);
+}
+.review-notice button:first-child { min-width: 0; max-width: calc(100% - 80px); }
+.review-notice button { color: var(--accent); font-size: 12px; padding: 3px 6px; }
+.composer .draft-conflict span { flex-basis: 115px; }
+.task-actions { margin: 5px 0; }
+.turn-section.match-focus { box-shadow: inset 3px 0 0 var(--accent); background: var(--accent-bg); }
+::highlight(review-match) { color: #261902; background: #f9d766; }
+.toast { max-width: 92vw; overflow-wrap: anywhere; }

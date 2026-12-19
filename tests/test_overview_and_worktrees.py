@@ -281,13 +281,19 @@ def test_prune_unregisters_idle_worktrees_and_skips_running(tmp_path: Path) -> N
         )
     store.update_round(idle.name, status="completed")
 
+    preview = prune_idle_worktrees(store, preview=True)
+    assert {Path(item["path"]).name:item["status"] for item in preview["items"]} == {
+        idle.name:"dirty", active.name:"running", orphan.name:"unknown", leftover.name:"unknown",
+    }
     result = prune_idle_worktrees(store)
-    assert set(result["removed"]) == {str(idle), str(orphan), str(leftover)}
+    assert not result["removed"] and not result["errors"]
+    assert set(result["protected"]) == {str(idle), str(orphan), str(leftover)}
     assert result["skipped_running"] == [str(active)]
-    assert result["errors"] == []
-    assert {path.name for path in store.worktrees_dir.iterdir()} == {active.name, "keep-file.txt"}
-    assert len(_git(repo, "worktree", "list", "--porcelain").split("worktree ")) == 3
-    assert prune_idle_worktrees(store) == {"removed": [], "skipped_running": [str(active)], "errors": []}
+    assert (idle / "untracked.txt").exists() and (leftover / "stale.txt").exists()
+    (idle / "untracked.txt").unlink()
+    assert prune_idle_worktrees(store, paths=[str(idle)])["removed"] == [str(idle)]
+    assert len(_git(repo, "worktree", "list", "--porcelain").split("worktree ")) == 4
+    assert not prune_idle_worktrees(store, paths=[str(idle)])["removed"]
 
 
 @pytest.mark.parametrize("root_is_link", [False, True])

@@ -54,6 +54,8 @@ export interface TurnDetail {
   reasoning_summaries: string[];
   assistant_messages: AssistantBlock[];
   commands: CommandRecord[];
+  workspace_changes?:string[];
+  preexisting_changes?:string[];
   changed_files: FileChangeRecord[];
   command_count: number;
   changed_file_count: number;
@@ -63,6 +65,8 @@ export interface TurnDetail {
 }
 
 export interface SessionSummary {
+  execution_dir?:string | null;
+  match_round?:number | null;
   mixed?:boolean;
   activity?: string | null;
   task_started_at?: string | null;

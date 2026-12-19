@@ -16,7 +16,7 @@ def compact(turns: list[TurnDetail]) -> list[TurnDetail]:
         if size > min(120*1024, budget):
             n = max(48, min(1600, budget//(10*max(1,len(turns)-len(result)))))
             row = row.model_copy(update={
-                "prompt": row.prompt[:n], "changed_files": [], "deferred": True, "preview_only":True,
+                "prompt": row.prompt[:n], "changed_files": [], "workspace_changes": [], "preexisting_changes": [], "deferred": True, "preview_only":True,
                 "assistant_messages": [m.model_copy(update={"text":m.text[:n]}) for m in final[-1:]],
                 "error_reason": row.error_reason[:n] if row.error_reason else None,
             })

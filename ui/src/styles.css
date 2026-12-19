@@ -675,3 +675,11 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
 .route-hint span{min-width:0}
 .turn-meta{flex-wrap:wrap}
 @media(max-width:480px){.reading-bar{padding:4px;gap:3px}.reading-bar select{max-width:52px}.composer{padding:6px 8px}}
+
+.settings-nav{display:flex;flex-wrap:wrap;gap:4px;border-bottom:1px solid var(--bd-1);padding:8px 14px}
+.settings-heading{margin:8px 0 0;color:var(--accent);font-size:13px;padding-top:8px;border-top:1px solid var(--bd-1)}
+.settings-heading:first-child{margin:0;border:0;padding-top:0}
+.quota-progress{display:block;width:100%;height:7px;accent-color:var(--accent-btn);margin:8px 0}
+.change-origin{margin:10px 0;font-size:12px;color:var(--fg-2);overflow-wrap:anywhere}
+.change-origin summary{cursor:pointer;margin-bottom:5px}
+.match-hit{color:var(--accent);white-space:nowrap}

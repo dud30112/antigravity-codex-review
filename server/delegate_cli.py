@@ -23,6 +23,7 @@ import threading
 import time
 import uuid
 from contextlib import suppress
+from dataclasses import dataclass
 from math import isfinite
 from pathlib import Path
 from typing import Any
@@ -31,6 +32,8 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+from server import workspace_changes
+from server.execution import conflicts, reservation
 from server.command_output import decode_output
 from server.codex_desktop import (
     ensure_codex_project_and_bind,
@@ -44,7 +47,7 @@ from server.codex_locator import CodexBinaryNotFoundError, locate_codex_binary
 from server.delegation_store import DelegationStore, prune_idle_worktrees
 from server.delegation_store import run_git as _run_git
 from server.doctor import run_doctor
-from server.models import DelegationRoundRecord, DelegationSessionRecord, IsolationMode
+from server.models import BUSY_STATES, DelegationRoundRecord, DelegationSessionRecord, IsolationMode
 from server.process_control import terminate_process_tree
 from server.routing_policy import (
     DEFAULT_ROUTING_MODE,
@@ -102,6 +105,7 @@ def _prepare_worktree(
         existing_path = Path(existing_worktree)
         if existing_path.is_dir():
             return existing_path, existing_branch
+        raise RuntimeError("Original worktree is no longer available.")
 
     if not _is_git_repo(workspace_dir):
         raise RuntimeError(
@@ -122,23 +126,8 @@ def _prepare_worktree(
 
 
 def _collect_git_changed_files(target_dir: Path) -> list[str]:
-    if not _is_git_repo(target_dir):
-        return []
-    proc = _run_git(target_dir, ["status", "--porcelain=v1", "-z"])
-    if proc.returncode != 0:
-        return []
-    files: list[str] = []
-    # NUL-delimited porcelain uses raw paths and puts the rename destination
-    # first, followed by a separate source field with no status prefix.
-    entries = iter(proc.stdout.split("\0"))
-    for entry in entries:
-        if len(entry) < 4:
-            continue
-        status = entry[:2]
-        files.append(entry[3:])
-        if "R" in status or "C" in status:
-            next(entries, None)
-    return files
+    status = workspace_changes.snapshot(target_dir)
+    return list(status.entries) if status else []
 
 
 def build_codex_command(
@@ -223,6 +212,8 @@ def _parse_json_event(
         if itype in ("command_execution", "commandexecution"):
             state["command_count"] += 1
         elif itype in ("file_change", "filechange"):
+            if item.get("status") in ("failed", "declined", "cancelled") or item.get("success") is False:
+                return
             changes = item.get("changes")
             if isinstance(changes, list):
                 for ch in changes:
@@ -288,7 +279,8 @@ def _read_prompt(args: argparse.Namespace) -> str:
 
 def _remaining_5h(quota: dict[str, Any], period: int = 300) -> float | None:
     codex = quota.get("codex")
-    if not isinstance(codex, dict) or codex.get("source") in ("rollout_cache", "account_cache"):
+    if (not isinstance(codex, dict) or codex.get("available") is False
+            or codex.get("source") in ("rollout_cache", "account_cache")):
         return None
     for key in ("primary", "secondary"):
         window = codex.get(key)
@@ -427,17 +419,37 @@ def _resolve_settings_route(
     )
 
 
-def effective_selection(settings, route, cli_model, override, isolation_mode, eff_catalog,
-                        eff_catalog_efforts, *, previous=False, quota=None):
-    if previous and cli_model and quota:
-        guard = _resolve_settings_route(settings, "silent_best", "standard", isolation_mode,
-            _remaining_5h(quota), None, weekly=_remaining_5h(quota,10080), extra_efforts=eff_catalog_efforts)
-        if guard.guardrail_triggered and cli_model != settings.default_model:
-            depth, _ = _reconcile_effort_for_model(guard.model,guard.reasoning_effort,eff_catalog)
-            return guard.model, depth, guard.guardrail_note
+@dataclass(frozen=True)
+class FinalSelection:
+    model: str
+    effort: str
+    warning: str | None
+    guardrail_triggered: bool
+    guardrail_note: str | None
+
+
+def final_selection(
+    settings: ReviewSettings, route: RouteDecision, cli_model: str | None, override: str | None,
+    isolation_mode: str, eff_catalog: list[dict[str, Any]], eff_catalog_efforts: list[str],
+    *, previous: bool = False, quota: dict | None = None, inherited_effort: bool = False,
+) -> FinalSelection:
+    """Resolve an explicit, inherited or automatic choice for both preview and execution."""
     model = cli_model or route.model
-    effort = route.reasoning_effort
-    if cli_model and not override:
+    effort = override or route.reasoning_effort
+    guarded = not cli_model and route.guardrail_triggered
+    note = route.guardrail_note if guarded else None
+    if previous and cli_model and cli_model != settings.default_model and quota:
+        # A change of model invalidates the previous model's implicit effort,
+        # but a user-selected effort remains authoritative when supported.
+        guard = _resolve_settings_route(
+            settings, "silent_best", "standard", isolation_mode, _remaining_5h(quota),
+            None if inherited_effort else override, weekly=_remaining_5h(quota, 10080),
+            extra_efforts=eff_catalog_efforts,
+        )
+        if guard.guardrail_triggered:
+            model, effort = guard.model, guard.reasoning_effort
+            guarded, note = True, guard.guardrail_note
+    if cli_model and not override and not guarded:
         saved = settings.effort_for_model(cli_model)
         if saved != "auto":
             effort = saved
@@ -446,9 +458,14 @@ def effective_selection(settings, route, cli_model, override, isolation_mode, ef
                 settings, route.routing_mode, route.task_tier, isolation_mode,
                 reasoning_effort_override="auto", extra_efforts=eff_catalog_efforts,
             ).reasoning_effort
-    reasoning_effort, effort_warning = _reconcile_effort_for_model(model, effort, eff_catalog)
+    resolved, warning = _reconcile_effort_for_model(model, effort, eff_catalog)
+    return FinalSelection(model, resolved or effort, warning, guarded, note)
 
-    return model, reasoning_effort, effort_warning
+
+def effective_selection(*args, **kwargs):
+    """Compatibility with the earlier three-field helper."""
+    choice = final_selection(*args, **kwargs)
+    return choice.model, choice.effort, choice.warning or choice.guardrail_note
 
 
 def _plan_route(
@@ -550,8 +567,11 @@ def run_delegation(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             return 2, {"status": "failed", "error": "No pending round for this run and session."}
 
     isolation_mode: IsolationMode = args.mode
-    if args.session_id and existing_rec is not None and not args.mode_explicit:
-        isolation_mode = existing_rec.isolation_mode
+    if not args.mode_explicit:
+        if reserved_round is not None:
+            isolation_mode = reserved_round.isolation_mode
+        elif args.session_id:
+            isolation_mode = existing_rec.isolation_mode if existing_rec else "read-only"
     routing_mode: RoutingMode = args.routing_mode or settings.routing_mode
     task_tier: TaskTier = args.task_tier or "standard"
     route = _resolve_settings_route(
@@ -607,6 +627,8 @@ def _execute_delegation(
 
     if args.cwd:
         workspace_dir = Path(args.cwd).expanduser().resolve()
+    elif reserved_round is not None:
+        workspace_dir = Path(reserved_round.workspace_dir).expanduser().resolve()
     elif existing_rec is not None:
         workspace_dir = Path(existing_rec.workspace_dir).expanduser().resolve()
     else:
@@ -647,10 +669,12 @@ def _execute_delegation(
             _remaining_5h(quota), args.reasoning_effort, extra_efforts=eff_catalog_efforts,
             weekly=_remaining_5h(quota, 10080),
         )
-    model, reasoning_effort, effort_warning = effective_selection(
+    choice = final_selection(
         settings, route, cli_model, args.reasoning_effort, isolation_mode, eff_catalog, eff_catalog_efforts,
         previous=args.previous_model, quota=quota if args.previous_model and not args.dry_run else {},
+        inherited_effort=args.inherited_effort,
     )
+    model, reasoning_effort, effort_warning = choice.model, choice.effort, choice.warning
 
     run_id = reserved_round.run_id if reserved_round else f"run-{uuid.uuid4().hex[:10]}"
     worktree_path: Path | None = None
@@ -658,6 +682,8 @@ def _execute_delegation(
     exec_cwd = workspace_dir
 
     if isolation_mode == "worktree":
+        if args.session_id and (not existing_rec or not existing_rec.worktree_path or not Path(existing_rec.worktree_path).is_dir()):
+            return 2, {"status": "failed", "error": "Original worktree missing. Start a new task explicitly."}
         if args.dry_run:
             worktree_path = Path(existing_rec.worktree_path) if (existing_rec and existing_rec.worktree_path) else (
                 store.worktrees_dir / f"{workspace_dir.name}-{run_id}"
@@ -729,6 +755,7 @@ def _execute_delegation(
             "command": cmd,
         }
 
+    baseline = workspace_changes.snapshot(exec_cwd) if isolation_mode != "read-only" and not skip_git_check else None
     snapshot = os.environ.pop("CODEX_REVIEW_SNAPSHOT", "")
     if reserved_round and args.session_id and snapshot:
         from server.session_store import SessionStore
@@ -736,6 +763,7 @@ def _execute_delegation(
             tmp_dir.rmdir()
             return 1, {"status": "failed", "error": "Codex 会话已在其他窗口更新，请检查后重发。"}
 
+    collision = None
     if reserved_round is not None:
         record = store.update_round(
             run_id,
@@ -749,20 +777,28 @@ def _execute_delegation(
             tmp_dir.rmdir()
             return 1, {"status": "cancelled", "error": "Delegation stopped before launch."}
     else:
-        _, round_rec = store.start_round(
-            run_id=run_id,
-            workspace_dir=str(workspace_dir),
-            prompt=prompt,
-            isolation_mode=isolation_mode,
-            source_model=args.source_model,
-            title=agy_title,
-            session_id=args.session_id,
-            worktree_path=str(worktree_path) if worktree_path else None,
-            worktree_branch=worktree_branch,
-            model=model,
-            reasoning_effort=reasoning_effort,
-            pid=os.getpid(),
-        )
+        # Direct CLI invocations share the same reservation with the MCP app.
+        with reservation(store.data_dir):
+            prior = store.get_by_session_id(args.session_id) if args.session_id else None
+            same_thread = prior and any(r.status in BUSY_STATES for r in prior.rounds)
+            collision = conflicts(store, workspace_dir, isolation_mode, str(worktree_path) if worktree_path else None)
+            if same_thread or collision == "writer":
+                tmp_dir.rmdir()
+                return 1, {"status":"failed", "error":"Session or workspace busy. Retry after the active task exits."}
+            _, round_rec = store.start_round(
+                run_id=run_id,
+                workspace_dir=str(workspace_dir),
+                prompt=prompt,
+                isolation_mode=isolation_mode,
+                source_model=args.source_model,
+                title=agy_title,
+                session_id=args.session_id,
+                worktree_path=str(worktree_path) if worktree_path else None,
+                worktree_branch=worktree_branch,
+                model=model,
+                reasoning_effort=reasoning_effort,
+                pid=os.getpid(),
+            )
 
     start_mono = time.perf_counter()
     state: dict[str, Any] = {
@@ -800,7 +836,22 @@ def _execute_delegation(
         creationflags=creationflags,
         start_new_session=sys.platform != "win32",
     )
-    store.update_round(run_id, child_pid=proc.pid)
+    registration = store.update_round(run_id, child_pid=proc.pid)
+    active = next((r for r in registration.rounds if r.run_id == run_id), None) if registration else None
+    if active is None or active.status != "running":
+        # Cancellation may land between the reservation check and Popen.
+        # Do not send the prompt after it has been withdrawn.
+        terminate_process_tree(proc.pid, wait_seconds=1.5)
+        with suppress(subprocess.TimeoutExpired, OSError):
+            proc.wait(timeout=2)
+        for stream in (proc.stdin, proc.stdout, stderr_fh):
+            if stream:
+                with suppress(OSError):
+                    stream.close()
+        with suppress(OSError):
+            stderr_file.unlink(missing_ok=True)
+            tmp_dir.rmdir()
+        return 1, {"status": active.status if active else "failed", "error": "Delegation stopped before dispatch."}
 
     assert proc.stdin is not None
     assert proc.stdout is not None
@@ -873,7 +924,9 @@ def _execute_delegation(
     last_msg_seen_mono: float | None = None
     last_stdout_mono = time.monotonic()
     forced_post_turn_exit = False
-    warning_note: str | None = None
+    warning_note: str | None = (
+        "Concurrent reads and writes in this workspace." if not reserved_round and collision == "reader" else None
+    )
     exit_code: int = 1
 
     try:
@@ -1001,6 +1054,12 @@ def _execute_delegation(
     except OSError:
         pass
 
+    changed_files_set: set[str] = set(state["changed_files"])
+    changed_files = sorted(changed_files_set)[:MAX_CHANGED_FILES]
+    after = workspace_changes.snapshot(exec_cwd) if baseline is not None else None
+    observed, prior = workspace_changes.classify(exec_cwd, changed_files_set, baseline, after)
+    observed, prior = observed[:MAX_CHANGED_FILES], prior[:MAX_CHANGED_FILES]
+
     # Wait briefly for any in-flight early sync thread so final sync never races on SQLite/JSON files.
     early_sync_still_alive = False
     if early_sync_thread is not None and early_sync_thread.is_alive():
@@ -1017,7 +1076,7 @@ def _execute_delegation(
     bound_sid = state["session_id"]
     if bound_sid and not args.no_desktop_project_sync:
         need_title = ((not args.session_id and round_rec.round_index == 1) or args.title) and not (
-            title_sync_info and title_sync_info.get("via_rpc")
+            title_sync_info and (title_sync_info.get("via_rpc") or title_sync_info.get("synced"))
         )
         final_sync_sqlite = settings.sync_codex_desktop_sqlite
         if early_sync_still_alive and final_sync_sqlite:
@@ -1026,33 +1085,31 @@ def _execute_delegation(
             warning_note = f"{warning_note} {sync_skip_note}".strip() if warning_note else sync_skip_note
         # Run a single batched final sync after Codex exits so title + project binding share
         # one `codex app-server` session, and optional SQLite/rollout promotion runs safely.
-        codex_project_info = ensure_codex_project_and_bind(
-            workspace_dir,
-            bound_sid,
-            codex_bin=codex_bin,
-            allow_create=True,
-            use_rpc=not args.codex_bin,
-            promote_source=True,
-            sync_sqlite=final_sync_sqlite,
-            thread_title=agy_title if need_title else None,
-        )
+        try:
+            codex_project_info = ensure_codex_project_and_bind(
+                workspace_dir,
+                bound_sid,
+                codex_bin=codex_bin,
+                allow_create=True,
+                use_rpc=not args.codex_bin,
+                promote_source=proc.poll() is not None,
+                sync_sqlite=final_sync_sqlite,
+                thread_title=agy_title if need_title else None,
+            )
+        except (OSError, ValueError, RuntimeError) as exc:
+            codex_project_info = {"bound": False, "sync_status": "failed", "warnings": [f"Desktop sync failed: {exc}"]}
         if codex_project_info.get("warnings"):
             warning_note = " ".join([warning_note or "", *codex_project_info["warnings"]]).strip()
         if need_title and isinstance(codex_project_info, dict) and codex_project_info.get("title_sync"):
             title_sync_info = codex_project_info["title_sync"]
 
-    changed_files_set: set[str] = set(state["changed_files"])
-    if isolation_mode != "read-only":
-        changed_files_set.update(_collect_git_changed_files(exec_cwd))
-    changed_files = sorted(changed_files_set)[:MAX_CHANGED_FILES]
-
     latest_rec = store.get_by_run_id(run_id)
     latest_rnd = next((r for r in (latest_rec.rounds if latest_rec else []) if r.run_id == run_id), None)
-    was_cancelled = latest_rnd is not None and latest_rnd.status == "cancelled"
+    was_cancelled = latest_rnd is not None and latest_rnd.status in ("cancelling", "stop_failed", "cancelled")
 
     error_code = None
     if was_cancelled:
-        final_status = "cancelled"
+        final_status = latest_rnd.status
         error_summary = latest_rnd.error_summary or "Cancelled by user."
     elif exit_code == 0 and not state["error"]:
         final_status = "completed"
@@ -1075,16 +1132,18 @@ def _execute_delegation(
 
     store.update_round(
         run_id,
-        status=final_status,
+        status=None if was_cancelled else final_status,
         exit_code=exit_code,
         duration_ms=duration_ms,
         command_count=state["command_count"],
         changed_files=changed_files,
+        workspace_changes=observed,
+        preexisting_changes=prior,
         final_message=clipped_final,
-        error_summary=error_summary,
+        error_summary=None if was_cancelled else error_summary,
         error_code=error_code,
         full_output_path=full_output_path,
-        ended=True,
+        ended=not was_cancelled,
     )
 
     summary = {
@@ -1096,8 +1155,8 @@ def _execute_delegation(
         "source_model": args.source_model,
         "model": model,
         "reasoning_effort": reasoning_effort,
-        "guardrail_triggered": route.guardrail_triggered,
-        "guardrail_note": route.guardrail_note,
+        "guardrail_triggered": choice.guardrail_triggered,
+        "guardrail_note": choice.guardrail_note,
         "web_search": bool(args.web_search),
         "isolation_mode": isolation_mode,
         "workspace_dir": str(workspace_dir),
@@ -1106,7 +1165,9 @@ def _execute_delegation(
         "duration_ms": duration_ms,
         "command_count": state["command_count"],
         "changed_files": changed_files,
-        "changed_file_count": len(changed_files),
+        "changed_file_count": len(changed_files_set),
+        "workspace_changes": observed,
+        "preexisting_changes": prior,
         "codex_project": codex_project_info,
         "title_sync": title_sync_info,
         "final_summary": clipped_final,
@@ -1132,6 +1193,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--session-id", default=None, help="Existing Codex session UUID for multi-turn follow-up")
     parser.add_argument("--run-id", help="Use an already registered pending delegation round")
     parser.add_argument("--source-model", default="Gemini", help="Label of delegating model shown in Codex Review")
+    parser.add_argument("--inherited-effort", action="store_true", help="Reasoning effort was inherited from the last turn")
     parser.add_argument("--previous-model", action="store_true", help="Apply quota policy to an inherited selection")
     parser.add_argument("--model", default=None, help="Override the model selected by the routing policy")
     extra_efforts = _catalog_efforts()

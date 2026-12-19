@@ -7,7 +7,7 @@ from contextlib import closing, suppress
 from pathlib import Path
 
 from server.models import SessionDetail
-from server.rollout_parser import RolloutParseState
+from server.rollout_parser import PARSER_VERSION, RolloutParseState
 
 
 class PageIndex:
@@ -15,7 +15,8 @@ class PageIndex:
         self.path = root / "session_index.sqlite"
 
     def save(self, state: RolloutParseState, detail: SessionDetail):
-        if detail.cursor != detail.file_size or detail.summary.status == "running" or not detail.turns:
+        if (detail.cursor != detail.file_size or detail.summary.status == "running"
+                or detail.summary.activity in ("waiting", "unknown") or not detail.turns):
             return
         with suppress(OSError, sqlite3.Error, ValueError):
             self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -24,7 +25,7 @@ class PageIndex:
                 db.execute("INSERT OR REPLACE INTO pages VALUES(?,?,?,?,?)", (
                     str(state.path), detail.file_mtime_ns, detail.file_size,
                     detail.model_dump_json(exclude={"turns"}),
-                    json.dumps([state.has_structured_items, [
+                    json.dumps([PARSER_VERSION, [
                         (t.turn_id, t.model, t.effort, t.started_at, state.lines.get(t.turn_id, [])) for t in detail.turns
                     ]]),
                 ))
@@ -51,7 +52,9 @@ class PageIndex:
             if detail.file_mtime_ns!=stat.st_mtime_ns or detail.file_size!=stat.st_size:
                 return
             detail.rollout_path = str(path)
-            structured, spans = json.loads(row[1])
+            version, spans = json.loads(row[1])
+            if version != PARSER_VERSION:
+                return
             end = min(len(spans), before-1) if before > 0 else len(spans)
             start = max(0, end-limit)
             with path.open("rb") as fh:
@@ -67,7 +70,6 @@ class PageIndex:
                         state._apply_record(rec)
                     if state.turn_order != [tid]:
                         return
-                    state.has_structured_items = structured
                     turn = state.build_turns()[0]
                     turn.round_index = i+1
                     turn.model, turn.effort = model, effort

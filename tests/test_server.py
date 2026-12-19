@@ -122,7 +122,7 @@ def test_m6_bootstrap_does_not_pollute_list_cache(tmp_path: Path, monkeypatch) -
     boot = tools["review_bootstrap"].fn(limit=25, include_overview=True).structured_content
     assert boot["overview"] is not None
 
-    listed = tools["review_list_sessions"].fn(limit=25, offset=0).structured_content
+    listed = asyncio.run(tools["review_list_sessions"].fn(limit=25, offset=0)).structured_content
     assert "overview" not in listed
     assert "quota" not in listed
 
@@ -201,7 +201,10 @@ def test_release_identity():
         assert load(file)["version"] == version
     assert load("plugin.json")["name"] == "antigravity-codex-review"
     assert list(load("mcp_config.json")["mcpServers"]) == ["cr"]
-    assert version in (root / "dist/index.html").read_text(encoding="utf-8")
+    assert load("ui/package-lock.json")["packages"][""]["version"] == version
+    for file in ("dist/index.html", "server/main.py", "server/codex_desktop.py",
+                 "ui/src/mcp.ts", "ui/src/components/SettingsModal.tsx"):
+        assert version in (root / file).read_text(encoding="utf-8"), file
 
 
 def test_assignment_settings_and_filters(tmp_path, monkeypatch):
@@ -216,7 +219,7 @@ def test_assignment_settings_and_filters(tmp_path, monkeypatch):
     srv = create_server(sessions_dir=tmp_path / "sessions", data_dir=tmp_path / "data")
     tools = {t.name: t.fn for t in srv._tool_manager.list_tools()}
     for status, ids in (("delegated", ["0", "1"]), ("local", ["2"]), ("failed", ["1"])):
-        rows = tools["review_list_sessions"](status=status).structured_content["sessions"]
+        rows = asyncio.run(tools["review_list_sessions"](status=status)).structured_content["sessions"]
         assert [s["session_id"] for s in rows] == ids
     patch = dict(quota_warn_5h=25, quota_warn_7d=12, weekly_guardrail=True, desktop_sync_enabled=False)
     tools["review_update_settings"](**patch)
@@ -243,7 +246,8 @@ def test_history_search_pagination_pins_and_cleanup(tmp_path):
     assert len(json.loads((data / "session_summary_cache.json").read_text(encoding="utf-8"))["entries"]) == 1010
     srv = create_server(sessions_dir=root, data_dir=data)
     tools = {t.name: t.fn for t in srv._tool_manager.list_tools()}
-    listing = tools["review_list_sessions"]
+    def listing(**kw):
+        return asyncio.run(tools["review_list_sessions"](**kw))
     first = listing(limit=25, pinned_ids=["id-0000"]).structured_content
     assert first["pinned_sessions"][0]["session_id"] == "id-0000"
     assert len(first["sessions"]) == 25 and first["has_more"]

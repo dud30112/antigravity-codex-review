@@ -15,6 +15,7 @@ from pydantic import BaseModel, ValidationError
 from server.delegation_store import DelegationStore, _atomic_write_json
 from server.models import (
     AssistantBlock,
+    BUSY_STATES,
     DelegationRoundRecord,
     DelegationSessionRecord,
     FileChangeRecord,
@@ -26,8 +27,8 @@ from server.models import (
     TurnStatus,
 )
 from server.page_index import PageIndex
-from server.session_search import matches as matches_search
-from server.rollout_parser import STALE_RUNNING_SECONDS, RolloutParseState, _normalize_project_dir
+from server.session_search import Query, SearchCoordinator, locate_body
+from server.rollout_parser import PARSER_VERSION, STALE_RUNNING_SECONDS, RolloutParseState, _normalize_project_dir
 
 
 SUMMARY_CACHE_SCHEMA_VERSION = 1
@@ -41,6 +42,7 @@ class _CachedRolloutSummary(BaseModel):
     session_id: str
     summary: SessionSummary
     changed_file_paths: list[str]
+    changed_file_rounds: dict[str, int]
 
 
 def _summary_cache_key(path: Path) -> str:
@@ -61,7 +63,7 @@ def default_codex_home() -> Path:
 
 
 def _map_delegation_status(status: str) -> SessionStatus:
-    if status == "running":
+    if status in BUSY_STATES:
         return "running"
     if status == "completed":
         return "completed"
@@ -100,6 +102,8 @@ def _round_to_synthetic_turn(rnd: DelegationRoundRecord, round_index: int) -> Tu
         duration_ms=rnd.duration_ms,
         assistant_messages=messages,
         changed_files=files,
+        workspace_changes=rnd.workspace_changes,
+        preexisting_changes=rnd.preexisting_changes,
         command_count=rnd.command_count,
         changed_file_count=len(files),
         error_reason=rnd.error_summary,
@@ -142,12 +146,13 @@ def _synthetic_summary_from_delegation(rec: DelegationSessionRecord) -> SessionS
         title = f"Delegation {rec.record_id[:10]}"
 
     unique_files = {fp for r in rec.rounds for fp in r.changed_files}
-    active_run_id = latest.run_id if (latest and latest.status == "running") else None
+    active_run_id = latest.run_id if (latest and latest.status in BUSY_STATES) else None
 
     return SessionSummary(
         session_id=rec.session_id or rec.record_id,
         title=title,
         project_dir=project_dir,
+        execution_dir=rec.workspace_dir,
         project_name=project_name,
         git_branch=rec.worktree_branch,
         model=latest.model if latest else None,
@@ -255,6 +260,8 @@ def _apply_round_to_turn(turn: TurnDetail, rnd: DelegationRoundRecord) -> TurnDe
         "delegation_round": rnd.round_index,
         "isolation_mode": rnd.isolation_mode,
         "worktree_path": rnd.worktree_path,
+        "workspace_changes": rnd.workspace_changes,
+        "preexisting_changes": rnd.preexisting_changes,
         "error_code": rnd.error_code,
     }
     if rnd.full_output_path:
@@ -265,7 +272,12 @@ def _apply_round_to_turn(turn: TurnDetail, rnd: DelegationRoundRecord) -> TurnDe
         updates["model"] = rnd.model
     if not turn.effort and rnd.reasoning_effort:
         updates["effort"] = rnd.reasoning_effort
-    if rnd.status == "running":
+    if rnd.changed_files:
+        changes = {f.path: f for f in turn.changed_files}
+        for path in rnd.changed_files:
+            changes.setdefault(path, FileChangeRecord(path=path))
+        updates.update(changed_files=list(changes.values()), changed_file_count=len(changes))
+    if rnd.status in BUSY_STATES:
         updates["status"] = "running"
     elif rnd.status == "cancelled" and turn.status != "aborted":
         updates["status"] = "aborted"
@@ -280,6 +292,7 @@ def _merge_summary_with_delegation(
     summary: SessionSummary,
     rec: DelegationSessionRecord | None,
     round_count: int,
+    merged_turns: list[TurnDetail] | None = None,
 ) -> SessionSummary:
     if rec is None or not rec.rounds:
         return summary
@@ -293,27 +306,38 @@ def _merge_summary_with_delegation(
         "round_count": round_count,
     }
     # A later Desktop turn supersedes a finished delegation in the same conversation.
-    current = (latest.status == "running" or not summary.task_started_at or
+    current = (latest.status in BUSY_STATES or not summary.task_started_at or
                (latest.ended_at or latest.started_at)[:19] >= summary.task_started_at[:19])
+    if not current and not rec.worktree_path and rec.isolation_mode != "worktree":
+        # A newer native round can revoke write access or change working directory.
+        updates["isolation_mode"] = summary.isolation_mode or "read-only"
     if current:
         updates["activity"] = _activity(rec, summary.activity)
         updates["task_started_at"] = latest.started_at
     if rec.title and not summary.indexed_title and not summary.title.lower().startswith("agy:"):
         updates["title"] = rec.title
     if rec.workspace_dir:
-        project_dir, project_name = _normalize_project_dir(rec.workspace_dir)
-        updates["project_dir"] = project_dir
-        updates["project_name"] = project_name
+        if current or rec.worktree_path or not summary.execution_dir:
+            updates["execution_dir"] = rec.workspace_dir
+        # A native thread can change directory before Review resumes it. Keep
+        # its original project. A Review worktree still belongs to its parent.
+        native = "desktop" in (summary.originator or "").casefold() or (
+            merged_turns and not merged_turns[0].is_delegated
+        )
+        if not native or rec.worktree_path or summary.project_dir == "(Unknown Workspace)":
+            project_dir, project_name = _normalize_project_dir(rec.workspace_dir)
+            updates["project_dir"] = project_dir
+            updates["project_name"] = project_name
     if rec.worktree_branch and not summary.git_branch:
         updates["git_branch"] = rec.worktree_branch
-    if latest.model and (latest.status == "running" or not summary.model):
+    if latest.model and (latest.status in BUSY_STATES or not summary.model):
         updates["model"] = latest.model
-    if latest.reasoning_effort and (latest.status == "running" or not summary.reasoning_effort):
+    if latest.reasoning_effort and (latest.status in BUSY_STATES or not summary.reasoning_effort):
         updates["reasoning_effort"] = latest.reasoning_effort
-    if latest.status == "running":
+    if latest.status in BUSY_STATES:
         updates["status"] = "running"
         updates["active_run_id"] = latest.run_id
-    elif summary.status == "running":
+    elif summary.status == "running" or summary.activity in ("waiting", "unknown"):
         updates["activity"] = summary.activity
         updates["task_started_at"] = summary.task_started_at
     elif current and latest.status in ("failed", "cancelled"):
@@ -322,6 +346,9 @@ def _merge_summary_with_delegation(
         updates["status"] = "completed"
     if rec.updated_at and (not summary.updated_at or rec.updated_at > summary.updated_at):
         updates["updated_at"] = rec.updated_at
+    if merged_turns is not None:
+        updates["changed_file_count"] = len({f.path for t in merged_turns for f in t.changed_files})
+        updates["command_count"] = sum(t.command_count for t in merged_turns)
     return summary.model_copy(update=updates)
 
 
@@ -352,6 +379,9 @@ class SessionStore:
         self.delegation_store = delegation_store
 
         self._cache_lock = threading.RLock()
+        self._searches = SearchCoordinator()
+        self._checkpoint = None
+        self._warm_turns = None
         self.pages = PageIndex(delegation_store.data_dir) if delegation_store else None
         self._shared_catalog = None
         self._expanded = None
@@ -378,7 +408,8 @@ class SessionStore:
             payload = json.loads(self._summary_cache_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return self._summary_cache
-        if not isinstance(payload, dict) or payload.get("schema_version") != SUMMARY_CACHE_SCHEMA_VERSION:
+        if (not isinstance(payload, dict) or payload.get("schema_version") != SUMMARY_CACHE_SCHEMA_VERSION
+                or payload.get("parser_version") != PARSER_VERSION):
             return self._summary_cache
         entries = payload.get("entries")
         if isinstance(entries, dict):
@@ -392,7 +423,7 @@ class SessionStore:
         return self._summary_cache
 
     def _save_summary_cache(self) -> None:
-        if not self._summary_cache_dirty or self._summary_cache_path is None:
+        if self._checkpoint or not self._summary_cache_dirty or self._summary_cache_path is None:
             return
         entries = self._load_summary_cache()
         # The index covers active and archived history. Only parsed timelines are bounded.
@@ -402,6 +433,7 @@ class SessionStore:
         try:
             _atomic_write_json(self._summary_cache_path, {
                 "schema_version": SUMMARY_CACHE_SCHEMA_VERSION,
+                "parser_version": PARSER_VERSION,
                 "entries": {path: entries[path].model_dump(mode="json") for path in entries},
             })
         except OSError:
@@ -411,7 +443,7 @@ class SessionStore:
         self._summary_cache_dirty = False
 
     def _remember_rollout_summary(self, state: RolloutParseState, summary: SessionSummary | None = None) -> None:
-        if self._summary_cache_path is None or state.offset > state.file_size:
+        if (self._summary_cache_path is None and not self._checkpoint) or state.offset > state.file_size:
             return
         entries = self._load_summary_cache()
         path = _summary_cache_key(state.path)
@@ -427,6 +459,8 @@ class SessionStore:
             session_id=state.session_id,
             summary=summary,
             changed_file_paths=_rollout_changed_files(state),
+            changed_file_rounds={p: turn.round_index for turn in state.turns_by_id.values()
+                                 for p in turn.changed_files_by_path},
         )
         self._summary_cache_dirty = True
 
@@ -521,7 +555,10 @@ class SessionStore:
                     state = None
         if state is None:
             state = RolloutParseState(path=path)
-        state.feed_file()
+        if self._checkpoint:
+            state.feed_file(checkpoint=self._checkpoint)
+        else:
+            state.feed_file()
         self._retain_state(path, state)
         self._remember_session_path(path, state.session_id, state.is_subagent)
         return state
@@ -533,16 +570,15 @@ class SessionStore:
     def _apply_summary_context(
         self, summary: SessionSummary, mtime_ns: int, now_ts: float | None,
     ) -> SessionSummary:
-        # Index titles determine the inferred delegation flag used by the rollout parser.
+        # A display name alone never establishes a Review delegation.
         updates: dict[str, object] = {}
         title = self._index_titles.get(summary.session_id)
         if title:
-            is_delegated = title.lower().startswith("agy:")
-            updates.update(title=title, indexed_title=True, is_delegated=is_delegated, source_model="Gemini" if is_delegated else None)
+            updates.update(title=title, indexed_title=True)
         if summary.status == "running" and mtime_ns > 0:
             now = time.time() if now_ts is None else now_ts
             if now - mtime_ns / 1e9 > STALE_RUNNING_SECONDS:
-                updates["status"] = "idle"
+                updates.update(status="idle", activity="unknown")
         return summary.model_copy(update=updates)
 
     def _build_rollout_summary(
@@ -556,8 +592,8 @@ class SessionStore:
         raw_summary = state.build_summary(turns=turns)
         self._remember_rollout_summary(state, raw_summary)
         summary = self._apply_summary_context(raw_summary, state.file_mtime_ns, now_ts)
-        round_count = len(_merge_turns_with_delegation(turns, delegation))
-        return _merge_summary_with_delegation(summary, delegation, round_count)
+        merged = _merge_turns_with_delegation(turns, delegation)
+        return _merge_summary_with_delegation(summary, delegation, len(merged), merged)
 
     def list_sessions(
         self,
@@ -567,14 +603,64 @@ class SessionStore:
         project_dir: str = "",
         archived: bool = False,
         now_ts: float | None = None,
+        query_token: str = "",
     ) -> list[SessionSummary]:
+        if query.strip() and self._checkpoint is None:
+            return self._search(query_token, False, query=query, limit=limit, project_dir=project_dir,
+                                archived=archived, now_ts=now_ts)
         with self._cache_lock:
             return self._list_sessions(query=query, limit=limit, archived=archived, now_ts=now_ts, project_dir=project_dir)
 
-    def listing(self, **kwargs):
-        """One discovery pass for filtered rows, the archive badge and global activity."""
+    def begin_search(self, query_token: str):
+        return self._searches.begin(query_token)
+
+    def _snapshot_turns(self, path, stat, now_ts):
+        # Build detached models, never expose live accumulators to the scan.
         with self._cache_lock:
-            self._shared_catalog = self._catalog()
+            state = self._states_by_path.get(path)
+            if state and (state.file_mtime_ns, state.file_size) == (stat.st_mtime_ns, stat.st_size):
+                return state.build_turns(now_ts=now_ts)
+        return None
+
+    def _search(self, token: str, include_activity: bool, **kwargs):
+        # Snapshot only paths and immutable summaries under the tailer's lock.
+        # Parsing and matching run on private state so a slow scan cannot pin the
+        # UI's active timeline, disturb its LRU or overwrite the persistent index.
+        check = self.begin_search(token)
+        reader = SessionStore(self.sessions_dir, self.session_index_path, self.delegation_store)
+        reader._checkpoint = check
+        reader._warm_turns = self._snapshot_turns
+        reader._searches = self._searches
+        reader.pages = None
+        with self._cache_lock:
+            check()
+            reader._shared_catalog = self._catalog()
+            reader._path_by_session_id = self._path_by_session_id.copy()
+            reader._path_info = self._path_info.copy()
+            original = self._load_summary_cache().copy()
+            reader._summary_cache = original.copy()
+        result = reader.listing(**kwargs) if include_activity else reader.list_sessions(**kwargs)
+        check()
+        if reader._summary_cache_dirty:
+            with self._cache_lock:
+                check()
+                cache = self._load_summary_cache()
+                for key, entry in reader._summary_cache.items():
+                    if entry is not original.get(key) and cache.get(key) is original.get(key):
+                        cache[key] = entry
+                        self._summary_cache_dirty = True
+                self._save_summary_cache()
+        return result
+
+    def listing(self, query_token: str = "", **kwargs):
+        """One discovery pass for filtered rows, the archive badge and global activity."""
+        if self._checkpoint is None:
+            if kwargs.get("query", "").strip():
+                return self._search(query_token, True, **kwargs)
+            self.begin_search(query_token)
+        with self._cache_lock:
+            if self._shared_catalog is None:
+                self._shared_catalog = self._catalog()
             try:
                 rows = self.list_sessions(**kwargs)
                 archived = self.count_archived_sessions()
@@ -582,6 +668,8 @@ class SessionStore:
                 cache = self._load_summary_cache()
                 now = time.time()
                 for sid, (stat, path) in self._shared_catalog.items():
+                    if self._checkpoint:
+                        self._checkpoint()
                     if self._is_in_archived_dir(path) or now - stat.st_mtime > STALE_RUNNING_SECONDS:
                         continue
                     entry = cache.get(_summary_cache_key(path))
@@ -594,7 +682,7 @@ class SessionStore:
                     if entry and not entry.is_subagent and entry.summary.status == "running":
                         running.add(sid)
                 for rec in self._delegations_map().values():
-                    if not rec.archived and any(r.status=="running" for r in rec.rounds):
+                    if not rec.archived and any(r.status in BUSY_STATES for r in rec.rounds):
                         running.add(rec.session_id or rec.record_id)
                 return rows, archived, sorted(running)
             finally:
@@ -646,19 +734,37 @@ class SessionStore:
                        key=lambda item: item[0].st_mtime_ns, reverse=True)
         delegations = self._delegations_map()
         cached_summaries = self._load_summary_cache()
-        q = query.strip().lower()
-        def matches(summary: SessionSummary) -> bool:
+        q = Query(query) if query.strip() else None
+        def matches(summary: SessionSummary, turns=None) -> bool:
             if project_dir and (not summary.project_dir or os.path.normcase(os.path.normpath(summary.project_dir)) != project_dir):
                 return False
             if not q:
                 return True
+            sid = summary.session_id
+            rec = delegations.get(sid)
+            stat, path = catalog.get(sid, (None, None))
             def details():
-                with suppress(OSError):
-                    item,_ = self._get_session_detail(summary.session_id, now_ts=now_ts,indexed=True)
-                    if item:
-                        return item.turns
-                return []
-            return matches_search(summary,q,details)
+                nonlocal turns
+                if turns is None:
+                    raw = self._warm_turns(path, stat, now_ts) if self._warm_turns and path else None
+                    if raw is None:
+                        raw = self._ensure_state(path).build_turns(now_ts=now_ts) if path else []
+                    turns = _merge_turns_with_delegation(raw, rec)
+                return turns
+
+            def file_rounds():
+                entry = cached_summaries.get(_summary_cache_key(path)) if path else None
+                if entry and not rec and (entry.mtime_ns, entry.size) == (stat.st_mtime_ns, stat.st_size):
+                    return entry.changed_file_rounds
+                return {f.path: t.round_index for t in details() for f in t.changed_files}
+
+            def body_search(terms):
+                key = (sid, path, stat.st_mtime_ns if stat else 0, stat.st_size if stat else 0, _revision(rec), terms)
+                return self._searches.result(key, lambda: locate_body(details(), terms, self._checkpoint))
+            try:
+                return q.locate(summary, file_rounds, body_search)
+            except OSError:
+                return False
 
         summaries: list[SessionSummary] = []
         seen_session_ids: set[str] = set()
@@ -667,8 +773,10 @@ class SessionStore:
             return bool(sid and sid in catalog and self._is_in_archived_dir(catalog[sid][1]) != archived)
 
         for stat, path in files:
+            if self._checkpoint:
+                self._checkpoint()
             summary: SessionSummary | None = None
-            state = self._states_by_path.get(path)
+            merged = None
             entry = cached_summaries.get(_summary_cache_key(path)) if cached_summaries else None
             if entry is not None and (entry.mtime_ns, entry.size) == (stat.st_mtime_ns, stat.st_size):
                 self._remember_session_path(path, entry.session_id, entry.is_subagent)
@@ -680,6 +788,12 @@ class SessionStore:
                 # Matching existing turns and synthetic delegation rounds requires the rollout timeline.
                 if delegation is None or not delegation.rounds:
                     summary = self._apply_summary_context(entry.summary, entry.mtime_ns, now_ts)
+                elif self._warm_turns:
+                    raw = self._warm_turns(path, stat, now_ts)
+                    if raw is not None:
+                        merged = _merge_turns_with_delegation(raw, delegation)
+                        base = self._apply_summary_context(entry.summary, entry.mtime_ns, now_ts)
+                        summary = _merge_summary_with_delegation(base, delegation, len(merged), merged)
             if summary is None:
                 try:
                     state = self._ensure_state(path, summary_stat=stat)
@@ -695,7 +809,7 @@ class SessionStore:
             if summary.archived != archived:
                 summary = summary.model_copy(update={"archived": archived})
             seen_session_ids.add(summary.session_id)
-            if matches(summary):
+            if matches(summary, merged):
                 summaries.append(summary)
                 if not q and limit is not None and len(summaries) >= limit:
                     break
@@ -704,6 +818,8 @@ class SessionStore:
         cutoff = min((summary.updated_at or "" for summary in summaries), default="") if limit is not None and len(summaries) >= limit else ""
         seen_records: set[str] = set()
         for rec in delegations.values():
+            if self._checkpoint:
+                self._checkpoint()
             if rec.record_id in seen_records:
                 continue
             seen_records.add(rec.record_id)
@@ -749,14 +865,16 @@ class SessionStore:
             for summary in active:
                 if selected is not None and summary.session_id not in selected:
                     continue
-                if summary.archived or summary.status == "running" or summary.active_run_id:
+                if (summary.archived or summary.status == "running" or summary.active_run_id
+                        or summary.activity in ("waiting", "unknown")):
                     continue
                 if summary.changed_file_count > 0 or summary.command_count > 0:
                     continue
                 detail, _ = self._get_session_detail(summary.session_id, now_ts=None, indexed=True)
                 if detail is None:
                     continue
-                if detail.summary.status == "running" or detail.summary.active_run_id:
+                if (detail.summary.status == "running" or detail.summary.active_run_id
+                        or detail.summary.activity in ("waiting", "unknown") or detail.cursor != detail.file_size):
                     continue
                 if detail.total_changed_files > 0 or detail.total_commands > 0:
                     continue
@@ -1001,7 +1119,12 @@ class SessionStore:
             self.pages.save(state, state.build_detail(now_ts=state.file_mtime_ns/1e9))
             state._indexed = state.file_mtime_ns
         merged_turns = _merge_turns_with_delegation(detail.turns, delegation)
-        merged_summary = _merge_summary_with_delegation(detail.summary, delegation, len(merged_turns))
+        merged_summary = _merge_summary_with_delegation(detail.summary, delegation, len(merged_turns), merged_turns)
+        if delegation:
+            files = {f.path: f for t in merged_turns for f in t.changed_files}
+            detail.total_changed_files = len(files)
+            detail.all_changed_files = list(files.values())
+            detail.total_commands = merged_summary.command_count
         if merged_summary.archived != path_archived:
             merged_summary = merged_summary.model_copy(update={"archived": path_archived})
         detail = detail.model_copy(
@@ -1135,7 +1258,7 @@ class SessionStore:
             indexed_title=self._index_titles.get(state.session_id),
             turns=rollout_turns,
         )
-        summary = _merge_summary_with_delegation(summary, delegation, len(all_turns))
+        summary = _merge_summary_with_delegation(summary, delegation, len(all_turns), all_turns)
         if summary.archived != path_archived:
             summary = summary.model_copy(update={"archived": path_archived})
         return (

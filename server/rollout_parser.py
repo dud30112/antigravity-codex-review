@@ -4,7 +4,7 @@ Supports:
 - Structured `event_msg` streams (`task_started`, `task_complete`, `turn_aborted`,
   `thread_settings_applied`, `token_count`, `item_completed` with `UserMessage`,
   `AgentMessage`, `Reasoning`, `CommandExecution`, `FileChange`).
-- Legacy / fallback `response_item` parsing when a rollout lacks `item_completed`.
+- Legacy / fallback `response_item` parsing per turn and message type.
 - Byte-offset incremental tailing that safely ignores incomplete trailing lines.
 """
 
@@ -15,6 +15,7 @@ import ntpath
 import posixpath
 import re
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -36,6 +37,8 @@ MAX_OUTPUT_PREVIEW_CHARS = 4000
 MAX_PROMPT_CHARS = 12000
 MAX_ASSISTANT_TEXT_CHARS = 24000
 STALE_RUNNING_SECONDS = 600
+# Shared by summary and byte-offset caches. A file can remain unchanged across upgrades.
+PARSER_VERSION = 2
 
 _UUID_RE = re.compile(
     r"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})"
@@ -211,12 +214,12 @@ class _TurnAccumulator:
     fallback_reasoning_order: list[str] = field(default_factory=list)
     pending_inputs: set[str] = field(default_factory=set)
     fallback_prompt: str = ""
-    has_structured_items: bool = False
+    completion_message: AssistantBlock | None = None
     dirty: bool = True
 
-    def to_model(self, *, use_fallback: bool, stale_idle: bool) -> TurnDetail:
+    def to_model(self, *, stale_idle: bool) -> TurnDetail:
         status = self.status
-        if status == "running" and stale_idle:
+        if status == "running" and (stale_idle or self.pending_inputs):
             status = "idle"
 
         structured_messages = [
@@ -228,24 +231,19 @@ class _TurnAccumulator:
             if i in self.fallback_messages_by_id
         ]
 
-        if not use_fallback:
-            prompt = self.prompt or self.fallback_prompt
-            reasoning = [self.reasoning_by_id[i] for i in self.reasoning_order if self.reasoning_by_id.get(i)]
-            messages = structured_messages
-            commands = [self.commands_by_id[i] for i in self.command_order if i in self.commands_by_id]
-        else:
-            prompt = self.prompt or self.fallback_prompt
-            reasoning = [
-                self.fallback_reasoning_by_id[i]
-                for i in self.fallback_reasoning_order
-                if self.fallback_reasoning_by_id.get(i)
-            ]
-            messages = fallback_messages or structured_messages
-            commands = [
-                self.fallback_commands_by_id[i]
-                for i in self.fallback_command_order
-                if i in self.fallback_commands_by_id
-            ]
+        # Some clients mix structured progress with a legacy answer, or only put
+        # the answer on task_complete. Prefer each structured category independently.
+        messages = structured_messages or fallback_messages
+        if not any(m.phase != "commentary" for m in messages):
+            final = [m for m in fallback_messages if m.phase != "commentary"]
+            messages = messages + (final or ([self.completion_message] if self.completion_message else []))
+        prompt = self.prompt or self.fallback_prompt
+        reasoning = [self.reasoning_by_id[i] for i in self.reasoning_order if self.reasoning_by_id.get(i)] or [
+            self.fallback_reasoning_by_id[i] for i in self.fallback_reasoning_order if self.fallback_reasoning_by_id.get(i)
+        ]
+        commands = [self.commands_by_id[i] for i in self.command_order if i in self.commands_by_id] or [
+            self.fallback_commands_by_id[i] for i in self.fallback_command_order if i in self.fallback_commands_by_id
+        ]
 
         changed_files = list(self.changed_files_by_path.values())
         return TurnDetail(
@@ -275,6 +273,9 @@ class RolloutParseState:
     path: Path
     session_id: str = ""
     cwd: str | None = None
+    execution_dir: str | None = None
+    isolation_mode: str = "read-only"
+    policy_turn_id: str | None = None
     git_branch: str | None = None
     model: str | None = None
     reasoning_effort: str | None = None
@@ -289,7 +290,6 @@ class RolloutParseState:
     offset: int = 0
     file_mtime_ns: int = 0
     file_size: int = 0
-    has_structured_items: bool = False
     turns_by_id: dict[str, _TurnAccumulator] = field(default_factory=dict)
     turn_order: list[str] = field(default_factory=list)
     active_turn_id: str | None = None
@@ -324,7 +324,7 @@ class RolloutParseState:
         self.active_turn_id = turn_id
         return turn
 
-    def feed_file(self) -> tuple[bool, bool, list[str]]:
+    def feed_file(self, *, checkpoint: Callable[[], None] | None = None) -> tuple[bool, bool, list[str]]:
         """Read any newly appended complete lines from disk.
 
         Returns `(changed, was_reset, dirty_turn_ids)`.
@@ -353,8 +353,12 @@ class RolloutParseState:
         parsed_any = False
         with self.path.open("rb") as fh:
             fh.seek(self.offset)
+            next_check = 0
             while True:
                 line_start = fh.tell()
+                if checkpoint and line_start >= next_check:
+                    checkpoint()
+                    next_check = line_start + 512 * 1024
                 raw = fh.readline()
                 if not raw:
                     break
@@ -374,12 +378,10 @@ class RolloutParseState:
                     continue
                 if isinstance(rec, dict):
                     self._apply_record(rec)
-                    # Structured turns do not use the duplicate response_item fallback.
+                    # Retain response offsets even in mixed-format threads. A later
+                    # structured event does not necessarily replace legacy messages.
                     kind = rec.get("type")
-                    body = rec.get("payload")
-                    user = isinstance(body, dict) and body.get("role") == "user"
-                    fallback = kind == "response_item" and (not self.has_structured_items or user)
-                    if self.active_turn_id and (kind in ("event_msg", "turn_context", "compacted") or fallback):
+                    if self.active_turn_id and kind in ("event_msg", "turn_context", "compacted", "response_item"):
                         self.lines.setdefault(self.active_turn_id, []).append(line_start)
                     parsed_any = True
 
@@ -388,6 +390,9 @@ class RolloutParseState:
 
     def _reset(self) -> None:
         self.cwd = None
+        self.execution_dir = None
+        self.isolation_mode = "read-only"
+        self.policy_turn_id = None
         self.git_branch = None
         self.model = None
         self.reasoning_effort = None
@@ -400,7 +405,6 @@ class RolloutParseState:
         self.last_event_at = None
         self.total_tokens = 0
         self.offset = 0
-        self.has_structured_items = False
         self.turns_by_id.clear()
         self.turn_order.clear()
         self.lines.clear()
@@ -485,8 +489,13 @@ class RolloutParseState:
 
     def _handle_turn_context(self, pl: dict[str, Any], timestamp: str | None) -> None:
         cwd = pl.get("cwd")
-        if isinstance(cwd, str) and cwd and not self.cwd:
-            self.cwd = cwd
+        if isinstance(cwd, str) and (posixpath.isabs(cwd) or (ntpath.splitdrive(cwd)[0] and ntpath.isabs(cwd))):
+            self.execution_dir = cwd
+            if not self.cwd:
+                self.cwd = cwd
+        policy = pl.get("sandbox_policy")
+        mode = policy.get("type") if isinstance(policy, dict) else policy
+        self.isolation_mode = "workspace-write" if mode == "workspace-write" else "read-only"
         model = pl.get("model")
         if isinstance(model, str) and model:
             self.model = model
@@ -494,6 +503,7 @@ class RolloutParseState:
         if effort:
             self.reasoning_effort = effort
         turn_id = pl.get("turn_id") if isinstance(pl.get("turn_id"), str) else None
+        self.policy_turn_id = turn_id or self.active_turn_id
         if turn_id:
             turn = self._get_or_create_turn(turn_id, timestamp=timestamp)
             if isinstance(model, str) and model:
@@ -545,13 +555,10 @@ class RolloutParseState:
             if isinstance(pl.get("duration_ms"), (int, float)):
                 turn.duration_ms = int(pl["duration_ms"])
             last_msg = pl.get("last_agent_message")
-            if isinstance(last_msg, str) and last_msg.strip() and not turn.messages_by_id:
-                text = last_msg.strip()
-                blk_id = f"final:{turn.turn_id}"
-                turn.messages_by_id[blk_id] = AssistantBlock(
-                    id=blk_id, phase="final", text=text, timestamp=turn.completed_at
+            if isinstance(last_msg, str) and last_msg.strip():
+                turn.completion_message = AssistantBlock(
+                    id=f"final:{turn.turn_id}", phase="final", text=last_msg.strip(), timestamp=turn.completed_at
                 )
-                turn.message_order.append(blk_id)
             turn.dirty = True
             return
 
@@ -589,9 +596,7 @@ class RolloutParseState:
             item = pl.get("item")
             if not isinstance(item, dict):
                 return
-            self.has_structured_items = True
             turn = self._get_or_create_turn(turn_id, timestamp=timestamp)
-            turn.has_structured_items = True
             self._handle_completed_item(
                 turn,
                 item,
@@ -747,6 +752,8 @@ class RolloutParseState:
             if name in ("request_user_input", "request_user_input_async", "ask_user"):
                 if pl.get("call_id"):
                     turn.pending_inputs.add(str(pl["call_id"]))
+                    if not turn.completed_at and turn.status != "aborted":
+                        turn.status = "running"
                     turn.dirty = True
                 return
             if name not in _EXEC_TOOL_NAMES:
@@ -828,13 +835,12 @@ class RolloutParseState:
         now_ts: float | None = None,
     ) -> list[TurnDetail]:
         stale_idle = self._is_stale_running(now_ts)
-        use_fallback = not self.has_structured_items
         result: list[TurnDetail] = []
         for tid in self.turn_order:
             if only_ids is not None and tid not in only_ids:
                 continue
             result.append(
-                self.turns_by_id[tid].to_model(use_fallback=use_fallback, stale_idle=stale_idle)
+                self.turns_by_id[tid].to_model(stale_idle=stale_idle)
             )
         return result
 
@@ -874,7 +880,6 @@ class RolloutParseState:
         latest_effort = next((t.effort for t in reversed(turns) if t.effort), None)
         total_duration = sum(t.duration_ms for t in turns if t.duration_ms) or latest_duration
         updated_at = self.last_event_at or _mtime_ns_to_iso(self.file_mtime_ns)
-        inferred_delegated = title.lower().startswith("agy:")
 
         activity = None
         if turns:
@@ -882,6 +887,8 @@ class RolloutParseState:
             if current and current.status == "running":
                 if current.pending_inputs:
                     activity = "waiting"
+                elif status == "idle":
+                    activity = "unknown"
                 elif any(cmd.status in ("running", "in_progress") for cmd in turns[-1].commands):
                     activity = "command"
                 else:
@@ -891,6 +898,9 @@ class RolloutParseState:
             title=title,
             project_dir=project_dir,
             project_name=project_name,
+            execution_dir=self.execution_dir or self.cwd,
+            isolation_mode=(self.isolation_mode if not turns or self.policy_turn_id == turns[-1].turn_id
+                            else "read-only"),
             git_branch=self.git_branch,
             model=self.model or (turns[-1].model if turns else None),
             reasoning_effort=latest_effort or self.reasoning_effort,
@@ -907,8 +917,6 @@ class RolloutParseState:
             updated_at=updated_at,
             duration_ms=total_duration,
             file_size=self.file_size,
-            is_delegated=inferred_delegated,
-            source_model="Gemini" if inferred_delegated else None,
         )
 
     def build_detail(

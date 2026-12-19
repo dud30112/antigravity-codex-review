@@ -43,7 +43,7 @@ def test_mcp_app_metadata_and_zero_token_visibility(tmp_path: Path, monkeypatch)
         html_path=fake_html,
         data_dir=tmp_path / "plugin-data",
     )
-    assert server.version == "0.3.5"
+    assert server.version == "0.3.6"
 
     async def _verify() -> None:
         tools = await server.list_tools()
@@ -413,6 +413,8 @@ def followup_session(tmp_path: Path) -> tuple[Path, str]:
     meta_line, *events = FIXTURE_PATH.read_text(encoding="utf-8").splitlines()
     meta = json.loads(meta_line)
     meta["payload"]["cwd"] = str(tmp_path)
+    events = [json.dumps({**evt, "payload": {**evt["payload"], "cwd": str(tmp_path)}})
+              if evt["type"] == "turn_context" else line for line in events for evt in [json.loads(line)]]
     (sessions_dir / FIXTURE_PATH.name).write_text("\n".join([json.dumps(meta), *events, ""]), encoding="utf-8")
     return sessions_dir, meta["payload"]["id"]
 
@@ -478,7 +480,7 @@ def test_send_followup_registers_round_before_background_spawn(
         assert Path(command[2]).name == "delegate_cli.py"
         assert command[command.index("--session-id") + 1] == session_id
         assert command[command.index("--cwd") + 1] == str(tmp_path)
-        assert command[command.index("--mode") + 1] == "workspace-write"
+        assert command[command.index("--mode") + 1] == "read-only"
         assert command[command.index("--data-dir") + 1] == str(data_dir)
         assert command[command.index("--source-model") + 1] == "Codex Review"
         assert "--delete-prompt-file" in command
@@ -766,8 +768,8 @@ def test_app_settings_diagnostics_and_pruning(tmp_path: Path, monkeypatch: pytes
         assert (await server.call_tool("review_run_doctor", {})).structured_content == {"ok": True, "checks": []}
 
         pruned = (await server.call_tool("review_prune_worktrees", {})).structured_content
-        assert pruned == {"removed": [str(idle)], "skipped_running": [], "errors": []}
-        assert not idle.exists()
+        assert not pruned["removed"] and pruned["items"][0]["status"] == "unknown"
+        assert idle.exists()
 
     asyncio.run(verify())
 
@@ -1011,6 +1013,15 @@ def test_session_worktree_diff_and_single_removal(tmp_path: Path) -> None:
 
         store.update_round("run-wt", status="completed", ended=True)
         removed = (await server.call_tool("review_remove_worktree", {"session_id": sid})).structured_content
+        assert not removed["removed"] and (wt / "新建文件.txt").exists()
+        assert "dirty" in removed["error"]
+        # Keep the unmerged commit even after the dirty files have been saved.
+        subprocess.run(["git", "add", "."], cwd=wt, check=True)
+        subprocess.run(["git", "commit", "-m", "save"], cwd=wt, check=True, capture_output=True)
+        refused = (await server.call_tool("review_remove_worktree", {"session_id": sid})).structured_content
+        assert not refused["removed"] and "unmerged" in refused["error"]
+        subprocess.run(["git", "merge", "--ff-only", "codex-review/run-wt"], cwd=repo, check=True, capture_output=True)
+        removed = (await server.call_tool("review_remove_worktree", {"session_id": sid})).structured_content
         assert removed["removed"] is True
         assert not wt.exists()
         updated_rec = store.get_by_session_id(sid)
@@ -1176,12 +1187,12 @@ def test_archive_unarchive_delete_desktop_sync_and_invalid_cleanup(
         preview_ids = {s["session_id"] for s in preview["sessions"]}
         assert preview_ids == {empty_sid, "run-orphan"}
 
-        # 6. Delete all invalid sessions removes both rollout & orphan delegation + output file
+        # 6. Delete all invalid sessions removes both rollout & orphan delegation but retains outputs by default
         cleaned = (await server.call_tool("review_cleanup_invalid_sessions", {"action": "delete"})).structured_content
         assert set(cleaned["processed"]) == {empty_sid, "run-orphan"}
         assert cleaned["errors"] == []
         assert not empty_file.exists()
-        assert not out_file.exists()
+        assert out_file.exists()
         assert dstore.get_by_run_id("run-orphan") is None
 
         # 7. Single delete on desktop_arch_sid removes both archived rollout and delegation

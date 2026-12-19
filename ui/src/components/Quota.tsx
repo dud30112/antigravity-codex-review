@@ -19,6 +19,13 @@ export function Quota({ openSettings,count,initial, ready, running, finished, se
 }) {
   const locale=resolveLocale(settings?.ui_locale);
   const [data, setData] = useState(initial);
+  const [now,setNow] = useState(Date.now);
+  const [open,setOpen] = useState(false);
+  useEffect(()=>{
+    if (!open) return;
+    const timer=window.setInterval(()=>setNow(Date.now()),1000);
+    return ()=>window.clearInterval(timer);
+  },[open]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const dialog = useRef<HTMLDialogElement>(null);
@@ -78,17 +85,17 @@ export function Quota({ openSettings,count,initial, ready, running, finished, se
     : c?.source === 'recent_cache' ? t(locale,'cachedRead') : c?.source === 'app_server' ? t(locale,'liveRead') : t(locale,'waitingRead');
   return <>
     <button type="button" class="quota-pill tabular" title={[c?.plan_type, state, updated, warning].filter(Boolean).join(" · ")}
-      onClick={() => { dialog.current?.showModal(); void poll.refresh(true); }}>
+      onClick={() => { setNow(Date.now());setOpen(true);dialog.current?.showModal(); void poll.refresh(true); }}>
       {stale ? <span class="q-low">{state}</span> : c?.source === 'recent_cache' && <span>{t(locale,'cacheBadge')}</span>}
       {windows.length ? windows.map(w => <span class={w.low ? 'q-low' : ''}>{w.label} <strong>{Number(w.pct.toFixed(1))}%</strong></span>) : empty}
     </button>
-    <dialog class="review-panel" ref={dialog}>
+    <dialog class="review-panel" ref={dialog} onClose={()=>setOpen(false)}>
       <header><strong>Codex · {c?.plan_type || q?.plan || t(locale,'quotaDetails')}</strong>
         <button class="btn-ghost" onClick={()=>dialog.current?.close()}>{t(locale,'close')}</button></header>
       <section>
-        {windows.map(w => <article>{w.label} · {t(locale,'leftLabel')} {Number(w.pct.toFixed(1))}% {w.low && ' · '+t(locale,'lowLabel')}<br/>{t(locale,'resetLabel')} {w.reset || t(locale,'unknownTime')}</article>)}
+        {windows.map(w => <article key={w.label}>{w.label} · {t(locale,'leftLabel')} {Number(w.pct.toFixed(1))}% {w.low && ' · '+t(locale,'lowLabel')}<progress class="quota-progress" aria-label={w.label} value={w.pct} max={100}/>{t(locale,'resetLabel')} {w.reset || t(locale,'unknownTime')}</article>)}
         <p>{t(locale,'filterRunning')} · {count}</p>
-        <p>{state}{busy && ' · '+t(locale,'busyLabel')}{updated && ' · '+t(locale,'sampleLabel')+' '+updated}</p>
+        <p>{state}{updated && ' · '+Math.max(0,Math.floor((now-sampled)/1000))+(locale.startsWith('zh')?' 秒前':'s ago')}{busy && ' · '+t(locale,'busyLabel')}{updated && ' · '+t(locale,'sampleLabel')+' '+updated}</p>
         <p>{t(locale,'quotaLimit')} · {stale?'—':windows.filter(w=>w.label==='5h'?settings?.quota_guardrail_enabled&&w.pct<=settings.quota_guardrail_threshold_pct:
           w.label==='7d'&&settings?.weekly_guardrail&&w.pct<=(settings.quota_guard_7d??15)).map(w=>w.label).join(' + ')||t(locale,'notTriggered')}</p>
         <button class="btn-ghost" onClick={()=>{dialog.current?.close();openSettings()}}>{t(locale,'settings')}</button>

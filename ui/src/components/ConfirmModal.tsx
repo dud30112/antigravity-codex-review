@@ -6,6 +6,7 @@ interface ConfirmModalProps {
   locale: Locale;
   title: string;
   message: string;
+  children?: import("preact").ComponentChildren;
   danger?: boolean;
   busy?: boolean;
   onConfirm: () => void | Promise<void>;
@@ -15,7 +16,7 @@ interface ConfirmModalProps {
 export function ConfirmModal({
   locale,
   title,
-  message,
+  message, children,
   danger = true,
   busy = false,
   onConfirm,
@@ -52,6 +53,7 @@ export function ConfirmModal({
         </div>
         <div class="modal-body">
           <p class="confirm-msg">{message}</p>
+          {children}
         </div>
         <div class="modal-foot">
           <button type="button" class="btn-ghost" disabled={busy} onClick={onCancel}>

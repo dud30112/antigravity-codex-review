@@ -124,6 +124,7 @@ def test_ensure_codex_project_creates_reuses_and_backs_up(tmp_path: Path) -> Non
     res1 = ensure_codex_project_and_bind(workspace, "sess-1", codex_home=codex_home, allow_create=True)
     assert res1["created"] is True
     assert res1["bound"] is True
+    assert res1["sqlite_synced"] and res1["sync_status"] == "ok"
     assert res1["project_id"] is not None
     assert (codex_home / ".codex-global-state.json.agy-orbit.bak").is_file()
 
@@ -335,7 +336,7 @@ def test_quota_query_keeps_live_result_when_cache_write_fails(tmp_path: Path, mo
 
     monkeypatch.setattr(codex_desktop.os, "replace", replace)
     monkeypatch.setattr(codex_desktop, "locate_codex_binary", lambda explicit: tmp_path / "codex")
-    monkeypatch.setattr(codex_desktop, "_call_app_server_rpc", lambda *args, **kwargs: {})
+    monkeypatch.setattr(codex_desktop, "_call_app_server_rpc", lambda *a, **kw: {"rateLimits": {"primary": {"usedPercent": 5}}})
 
     quota = query_codex_quota(data_dir=data_dir, codex_home=tmp_path)
     assert quota["codex"]["source"] == "app_server"
@@ -713,3 +714,74 @@ def test_duplicate_legacy_roots_stop_canonical_write(tmp_path, monkeypatch):
     res = ensure_codex_project_and_bind(folder, "sess-1", codex_home=home)
     assert not res["bound"] and not res["created"]
     assert "Multiple projects" in res["warnings"][0]
+
+
+@pytest.mark.parametrize("invalid", ["other-session", "outside", "active", "partial", "changed"])
+def test_unverified_rollout_protection_and_partial_report(tmp_path, monkeypatch, invalid):
+    from server import desktop_compat
+    monkeypatch.setattr(codex_desktop, "_is_codex_desktop_running", lambda: False)
+    home = _init_fake_codex_home(tmp_path)
+    rollout = home / "sessions" / "rollout-sess-1.jsonl"
+    if invalid == "other-session":
+        rollout.write_bytes(rollout.read_bytes().replace(b"sess-1", b"sess-2"))
+    if invalid == "outside":
+        other = tmp_path / "outside.jsonl"
+        other.write_bytes(rollout.read_bytes())
+        rollout = other
+        conn = sqlite3.connect(home / "state_5.sqlite")
+        conn.execute("UPDATE threads SET rollout_path=? WHERE id='sess-1'", (str(rollout),))
+        conn.commit()
+        conn.close()
+    if invalid == "active":
+        rollout.write_bytes(rollout.read_bytes() + b'{"type":"event_msg","payload":{"type":"task_started"}}\n')
+    if invalid == "partial":
+        rollout.write_bytes(rollout.read_bytes() + b'{"type":')
+    original = rollout.read_bytes()
+    if invalid == "changed":
+        old = desktop_compat.replace_if_current
+
+        def concurrent_write(path, *args, **kwargs):
+            if path == rollout:
+                with path.open("ab") as fh:
+                    fh.write(b'{}\n')
+            old(path, *args, **kwargs)
+        monkeypatch.setattr(desktop_compat, "replace_if_current", concurrent_write)
+    res = ensure_codex_project_and_bind(tmp_path / "project", "sess-1", codex_home=home)
+    assert res["bound"] and res["sync_status"] == "partial" and not res["sqlite_synced"]
+    assert res["warnings"]
+    assert rollout.read_bytes() == original + (b'{}\n' if invalid == "changed" else b'')
+    assert not list(rollout.parent.glob(".review-*.tmp"))
+    conn = sqlite3.connect(home / "state_5.sqlite")
+    assert conn.execute("SELECT source FROM threads WHERE id='sess-1'").fetchone() == ("exec",)
+    conn.close()
+
+
+def test_conflicting_assignment_preserved(tmp_path, monkeypatch):
+    monkeypatch.setattr(codex_desktop, "_is_codex_desktop_running", lambda: False)
+    home = _init_fake_codex_home(tmp_path)
+    gs = home / ".codex-global-state.json"
+    original = json.dumps({"thread-project-assignments": {"sess-1": {"projectKind": "local", "projectId": "other"}}})
+    gs.write_text(original, encoding="utf-8")
+    res = ensure_codex_project_and_bind(tmp_path / "project", "sess-1", codex_home=home)
+    assert not res["bound"] and not res["sqlite_synced"] and res["sync_status"] == "failed"
+    assert gs.read_text(encoding="utf-8") == original
+    conn = sqlite3.connect(home / "state_5.sqlite")
+    assert conn.execute("SELECT project_id FROM threads WHERE id='sess-1'").fetchone() == (None,)
+    conn.close()
+
+
+def test_changed_global_json_is_not_overwritten(tmp_path, monkeypatch):
+    monkeypatch.setattr(codex_desktop, "_is_codex_desktop_running", lambda: False)
+    home = _init_fake_codex_home(tmp_path)
+    gs = home / ".codex-global-state.json"
+    old = codex_desktop.replace_if_current
+
+    def mutate(path, *args, **kwargs):
+        path.write_bytes(b'{"updated":1}')
+        old(path, *args, **kwargs)
+
+    monkeypatch.setattr(codex_desktop, "replace_if_current", mutate)
+    result = ensure_codex_project_and_bind(tmp_path / "project", "sess-1", codex_home=home)
+    assert result["sync_status"] == "partial" and result["bound"] and not result["sqlite_synced"]
+    assert gs.read_bytes() == b'{"updated":1}'
+    assert not list(home.glob(".review-*.tmp"))

@@ -41,16 +41,17 @@ export function SessionList({ prefs, sessions, pinned, order, selectedId, locale
                       <span class="sc-title truncate">{pinned.has(s.session_id) && '★ '}{s.title}</span>
                     </div>
                     <div class="sc-row2">
-                      <span class="truncate">{activity(s)} · {prefs[projectKey(s.project_dir)]?.alias || s.project_name}</span>
+                      <span class="truncate">{activity(s,Date.now(),locale)} · {prefs[projectKey(s.project_dir)]?.alias || s.project_name}</span>
                       <span class="tabular">{fmtRelTime(s.updated_at, locale)}</span>
                     </div>
                     <div class="sc-row3">
                       <span class="meta-chip truncate">{sessionSource(s)}</span>
+                      {s.match_round && <span class="match-hit">{locale.startsWith("zh")?"第 "+s.match_round+" 轮":"#"+s.match_round}</span>}
                       {s.isolation_mode && (
                         <span class={`mode-tag mode-${s.isolation_mode}`}>{s.isolation_mode}</span>
                       )}
                       {s.changed_file_count > 0 && (
-                        <span class="meta-chip tabular">{s.changed_file_count} files</span>
+                        <span class="meta-chip tabular">{s.changed_file_count} {locale.startsWith("zh")?"文件":"files"}</span>
                       )}
                       {s.total_tokens > 0 && (
                         <span class="meta-chip mono tabular">{fmtTokens(s.total_tokens)}</span>

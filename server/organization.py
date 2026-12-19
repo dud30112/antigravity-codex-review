@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import threading
+from server.models import BUSY_STATES
 import time
 import uuid
 import sqlite3
@@ -83,7 +84,7 @@ def inventory(home, store, session_id=""):
                 choices["archive"] = "按桌面端状态" + ("归档" if archived else "恢复") + "本地记录"
             if not row and rec and not rec.archived and rec.session_id:
                 choices["hide"] = "仅归档 Review 记录（保留文件）"
-            if rec and any(r.status == "running" for r in rec.rounds):
+            if rec and any(r.status in BUSY_STATES for r in rec.rounds):
                 choices.clear()
                 problems.append("运行中，暂不整理")
             rows.append(dict(id=sid, title=name or (rec.title if rec else None) or sid,
@@ -152,7 +153,7 @@ class Organizer:
         sid, kind, dest = entry["id"], entry["kind"], entry["after"]
         if kind in ("archive", "hide"):
             record = self.store.get_by_session_id(sid, verify_liveness=False)
-            if not record or record.archived != entry["before"] or any(r.status == "running" for r in record.rounds):
+            if not record or record.archived != entry["before"] or any(r.status in BUSY_STATES for r in record.rounds):
                 raise ValueError("本地记录已变化")
             saved = self.store.set_archived(sid, dest)
             if not saved or saved.archived != dest:

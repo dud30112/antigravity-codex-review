@@ -10,7 +10,7 @@ import os
 import posixpath
 import re
 import queue
-import shutil
+from contextlib import closing
 import sqlite3
 import subprocess
 import sys
@@ -22,6 +22,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from server.desktop_compat import promote_rollout, replace_if_current, revision
 from server.codex_locator import CodexBinaryNotFoundError, locate_codex_binary
 from server.delegation_store import _atomic_write_json, resolve_data_dir
 from server.process_control import terminate_process_tree
@@ -193,7 +194,7 @@ class _AppServerSession:
                     "id": 1,
                     "method": "initialize",
                     "params": {
-                        "clientInfo": {"name": "codex-review", "version": "0.3.5"},
+                        "clientInfo": {"name": "codex-review", "version": "0.3.6"},
                         "capabilities": {"experimentalApi": True},
                     },
                 }
@@ -457,6 +458,8 @@ def read_rollout_fallback_quota_status(codex_home: Path | str | None = None) -> 
 
 def _quota_scope(profile: dict) -> str | None:
     account = profile.get("account") or {}
+    if not isinstance(account, dict):
+        raise _InvalidQuota("Invalid Codex account response.")
     if not profile.get("userId") or not account.get("planType"):
         return None
     parts = [profile["userId"], account["planType"], account.get("workspaceName")]
@@ -498,38 +501,68 @@ class QuotaConnection:
         with self._lock:
             if self._timer:
                 self._timer.cancel()
+            previous, self.scope = self.scope, None
             try:
-                if self._session is None:
-                    self._session = _AppServerSession(binary, timeout=8.0, codex_home=home).__enter__()
-                else:
-                    self._session.renew_deadline()
-                previous = self.scope
-                self.scope = None
-                if cache_dir is not None:
-                    profile = self._session.call("account/read", {"refreshToken": False})
-                    self.scope = _quota_scope(profile)
-                    if previous and previous != self.scope:
-                        self._close_locked()
+                for attempt in range(2):
+                    if self._session is None:
                         self._session = _AppServerSession(binary, timeout=8.0, codex_home=home).__enter__()
+                    else:
+                        self._session.renew_deadline()
+                    plan = None
+                    if cache_dir is not None:
                         profile = self._session.call("account/read", {"refreshToken": False})
                         self.scope = _quota_scope(profile)
-                    if self.scope and max_age:
-                        cached = read_cached_codex_quota(data_dir=cache_dir, max_age_seconds=max_age, scope=self.scope)
-                        if cached:
-                            self._schedule_expiry()
-                            return {"cached": cached[0]}
-                result = self._session.call("account/rateLimits/read", {})
-                if self.scope and (result.get("rateLimits") or {}).get("planType") != (
-                    profile.get("account") or {}
-                ).get("planType"):
-                    self.scope = None
-                    self._close_locked()
+                        plan = (profile.get("account") or {}).get("planType")
+                        if not attempt and previous and previous != self.scope:
+                            self.scope = None
+                            self._close_locked()
+                            continue
+                        if self.scope and max_age and not attempt:
+                            cached = read_cached_codex_quota(data_dir=cache_dir, max_age_seconds=max_age, scope=self.scope)
+                            if cached:
+                                sample = cached[0]["codex"]
+                                if sample.get("plan_type") == plan and (sample.get("primary") or sample.get("secondary")):
+                                    self._schedule_expiry()
+                                    return {"cached": cached[0]}
+                    result = self._session.call("account/rateLimits/read", {})
+                    try:
+                        _active_limits(result, plan)
+                    except _InvalidQuota:
+                        # A subscription change can straddle the two calls. Never cache
+                        # the mismatched response or let it drive automatic routing.
+                        self.scope = None
+                        if attempt:
+                            raise
+                        self._close_locked()
+                        continue
+                    self._schedule_expiry()
                     return result
-                self._schedule_expiry()
-                return result
+                raise _InvalidQuota("Unable to verify quota.")
             except Exception:
                 self._close_locked()
                 raise
+
+
+class _InvalidQuota(RuntimeError):
+    pass
+
+
+def _active_limits(raw: dict, plan: str | None = None) -> dict:
+    """Use the main Codex bucket only, never substitute a model-specific bucket."""
+    main = raw.get("rateLimits")
+    main = main if isinstance(main, dict) else {}
+    by_id = raw.get("rateLimitsByLimitId")
+    bucket = by_id.get("codex") if isinstance(by_id, dict) else None
+    selected = main
+    if not any(_format_window(main.get(k)) for k in ("primary", "secondary")):
+        if not isinstance(bucket, dict) or not any(_format_window(bucket.get(k)) for k in ("primary", "secondary")):
+            raise _InvalidQuota("No usable Codex quota window. Refresh to retry.")
+        selected = {**bucket, "planType": bucket.get("planType") or main.get("planType")}
+    if (plan and selected.get("planType") != plan) or (
+        main.get("planType") and selected.get("planType") != main["planType"]
+    ):
+        raise _InvalidQuota("Codex subscription changed while reading quota. Refresh to retry.")
+    return selected
 
 
 def query_codex_quota(
@@ -569,7 +602,7 @@ def query_codex_quota(
                     reader.close()
         else:
             raw = _call_app_server_rpc(binary, "account/rateLimits/read", {}, timeout=8.0, codex_home=rpc_home)
-        rl = raw.get("rateLimits") if isinstance(raw.get("rateLimits"), dict) else {}
+        rl = _active_limits(raw)
         buckets: dict[str, Any] = {}
         by_id = raw.get("rateLimitsByLimitId")
         if isinstance(by_id, dict):
@@ -599,6 +632,9 @@ def query_codex_quota(
             },
             "antigravity": dict(_ANTIGRAVITY_QUOTA),
         }
+    except _InvalidQuota as exc:
+        return {"codex": {"available": False, "error": str(exc), "clear_previous": True},
+                "antigravity": dict(_ANTIGRAVITY_QUOTA)}
     except (CodexBinaryNotFoundError, OSError, TimeoutError, RuntimeError) as exc:
         err_msg = str(exc)
     else:
@@ -631,12 +667,8 @@ def _upsert_session_index_title(codex_home: Path, session_id: str, title: str) -
     index_path = codex_home / "session_index.jsonl"
     now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     entry = json.dumps({"id": session_id, "thread_name": title, "updated_at": now_iso}, ensure_ascii=False)
-    try:
-        index_path.parent.mkdir(parents=True, exist_ok=True)
-        with index_path.open("a", encoding="utf-8") as fh:
-            fh.write(entry + "\n")
-    except OSError:
-        pass
+    with index_path.open("a", encoding="utf-8") as fh:
+        fh.write(entry + "\n")
 
 
 def set_codex_thread_name(
@@ -672,26 +704,26 @@ def set_codex_thread_name(
         except (CodexBinaryNotFoundError, OSError, TimeoutError, RuntimeError) as exc:
             rpc_error = str(exc)
 
+    local_ok = False
     if not rpc_ok and sync_sqlite:
-        # Safe fallback: append to session_index.jsonl and optionally update threads.name if SQLite sync is enabled.
-        _upsert_session_index_title(home, session_id, title)
         db_path = home / "state_5.sqlite"
-        if sync_sqlite and db_path.is_file():
-            try:
-                conn = sqlite3.connect(str(db_path), timeout=3.0)
-                cur = conn.cursor()
-                cols = {r[1] for r in cur.execute('PRAGMA table_info("threads")')}
-                if {"id", "name"}.issubset(cols):
-                    cur.execute("UPDATE threads SET name = ? WHERE id = ?", (title, session_id))
-                    conn.commit()
-                conn.close()
-            except sqlite3.Error:
-                pass
+        try:
+            with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=rw", uri=True, timeout=3.0)) as db:
+                db.execute("UPDATE threads SET name = ? WHERE id = ? AND (name IS NULL OR name != ?)",
+                           (title, session_id, title))
+                if db.execute("SELECT name FROM threads WHERE id=?", (session_id,)).fetchone() != (title,):
+                    raise ValueError("Could not verify thread title.")
+                db.commit()
+            _upsert_session_index_title(home, session_id, title)
+            local_ok = True
+        except (sqlite3.Error, ValueError, OSError) as exc:
+            rpc_error = f"Title sync incomplete: {exc}"
 
     return {
         "title": title,
         "via_rpc": rpc_ok,
-        "warning": rpc_error if not rpc_ok else None,
+        "synced": local_ok or rpc_ok,
+        "warning": rpc_error,
     }
 
 
@@ -723,40 +755,6 @@ def _is_codex_desktop_running() -> bool:
         )
         return "codex.exe" in proc.stdout.lower()
     except (OSError, subprocess.TimeoutExpired):
-        return False
-
-
-def _promote_rollout_source_to_interactive(rollout_path_str: str | None) -> bool:
-    """Update line 1 `session_meta.payload.source` from `'exec'` to `'vscode'` atomically.
-
-    `codex app-server` reconciles `threads.source` from the rollout's `session_meta` header
-    and hides `'exec'` threads from Codex Desktop's default interactive `thread/list`.
-    """
-    if not rollout_path_str:
-        return False
-    cleaned = rollout_path_str[4:] if rollout_path_str.startswith("\\\\?\\") else rollout_path_str
-    path = Path(cleaned)
-    if not path.is_file():
-        return False
-    try:
-        with path.open("rb") as fh:
-            first_raw = fh.readline()
-            if not first_raw:
-                return False
-            first_obj = json.loads(first_raw.decode("utf-8", errors="replace"))
-            if not isinstance(first_obj, dict) or first_obj.get("type") != "session_meta":
-                return False
-            pl = first_obj.get("payload")
-            if not isinstance(pl, dict) or pl.get("source") != "exec":
-                return False
-            pl["source"] = "vscode"
-            new_first = (json.dumps(first_obj, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
-            rest = fh.read()
-        tmp_path = path.with_name(f".{path.name}.{uuid.uuid4().hex[:8]}.tmp")
-        tmp_path.write_bytes(new_first + rest)
-        os.replace(tmp_path, path)
-        return True
-    except (OSError, json.JSONDecodeError):
         return False
 
 
@@ -793,10 +791,12 @@ def _ensure_sqlite_project(
         if len(matches) > 1 or (matches and preferred_id and preferred_id not in matches):
             return None, False, "Multiple projects or conflicting project IDs. Select a project manually."
         matched_pid = next(iter(matches), None)
-        if session_id and not source_only:
+        if session_id:
             row = cur.execute("SELECT project_id FROM threads WHERE id=?", (session_id,)).fetchone()
             if row is None:
                 return None, False, "Thread not found. Project binding skipped."
+            if (row[0] and row[0] != matched_pid) or (source_only and row[0] != matched_pid):
+                return None, False, "Conflicting project assignment. No local changes made."
 
         created = False
         if matched_pid is None and allow_create:
@@ -830,23 +830,29 @@ def _ensure_sqlite_project(
                 actual = cur.execute("SELECT project_id FROM threads WHERE id=?", (session_id,)).fetchone()
                 if actual != (matched_pid,):
                     return None, False, "Project binding could not be verified."
-            # Codex Desktop's default interactive `thread/list` hides `source='exec'` threads
-            # and reconciles `threads.source` from line 1 of `rollout_path`. Promote both
-            # atomically once Codex CLI has closed the rollout so AGY threads appear in Codex Desktop.
-            if promote_source and {"id", "source"}.issubset(thread_cols):
-                if "rollout_path" in thread_cols:
-                    rp_row = cur.execute(
-                        "SELECT rollout_path FROM threads WHERE id = ? AND source = 'exec'",
-                        (session_id,),
-                    ).fetchone()
-                    if rp_row and isinstance(rp_row[0], str):
-                        _promote_rollout_source_to_interactive(rp_row[0])
-                cur.execute(
-                    "UPDATE threads SET source = 'vscode' WHERE id = ? AND source = 'exec'",
-                    (session_id,),
-                )
-
         conn.commit()
+        # Project binding and optional source promotion have separate outcomes.
+        # Do not touch the rollout before the project transaction is committed.
+        if promote_source and matched_pid and session_id and "source" in thread_cols:
+            try:
+                row = cur.execute(
+                    "SELECT rollout_path FROM threads WHERE id=? AND source='exec' AND project_id=?",
+                    (session_id, matched_pid),
+                ).fetchone()
+                if row:
+                    if not isinstance(row[0], str) or not row[0]:
+                        raise ValueError("No rollout path for source promotion.")
+                    promote_rollout(db_path.parent, session_id, row[0])
+                    cur.execute(
+                        "UPDATE threads SET source='vscode' WHERE id=? AND project_id=? AND source='exec' AND rollout_path=?",
+                        (session_id, matched_pid, row[0]),
+                    )
+                    if cur.execute("SELECT source FROM threads WHERE id=? AND project_id=?",
+                                   (session_id, matched_pid)).fetchone() != ("vscode",):
+                        raise ValueError("Could not verify source promotion.")
+                    conn.commit()
+            except (sqlite3.Error, OSError, ValueError, RecursionError, RuntimeError) as exc:
+                return matched_pid, created, f"Source sync incomplete: {exc}"
         return matched_pid, created, None
     except sqlite3.Error as exc:
         return None, False, f"SQLite project sync degraded: {exc}"
@@ -863,29 +869,31 @@ def _legacy_project_id(projects: dict, key: str) -> str | None:
     return "" if len(ids) > 1 else next(iter(ids), None)
 
 
-def _check_legacy_roots(home: Path, norm_path: str) -> str | None:
-    """Check both legacy stores before changing any canonical assignment."""
+def _check_legacy_roots(home: Path, norm_path: str, session_id: str | None) -> str | None:
+    """Verify each legacy assignment before changing the canonical project."""
     path = home / ".codex-global-state.json"
     db_path = home / ".codex-global-state.sqlite"
     stores = []
     try:
         if path.is_file():
-            data = json.loads(path.read_text(encoding="utf-8"))
-            stores.append(data.get("local-projects", {}) if isinstance(data, dict) else None)
+            stores.append(json.loads(path.read_text(encoding="utf-8")))
         if db_path.is_file():
-            db = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=3)
-            try:
-                row = db.execute("SELECT value FROM settings WHERE scope='global' AND key='local-projects'").fetchone()
-                if row:
-                    stores.append(json.loads(row[0]))
-            finally:
-                db.close()
-        for projects in stores:
-            if not isinstance(projects, dict):
+            with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=3)) as db:
+                rows = db.execute("SELECT key, value FROM settings WHERE scope='global' "
+                                  "AND key IN ('local-projects','thread-project-assignments')")
+                stores.append({key: json.loads(value) for key, value in rows})
+        for data in stores:
+            if not isinstance(data, dict) or not isinstance(data.get("local-projects", {}), dict):
                 return "Unexpected local-projects schema. Project binding skipped."
-            if _legacy_project_id(projects, _path_key(norm_path)) == "":
+            pid = _legacy_project_id(data.get("local-projects", {}), _path_key(norm_path))
+            if pid == "":
                 return "Multiple projects match this folder. Select a project manually."
-    except (OSError, ValueError, TypeError, sqlite3.Error) as exc:
+            assignments = data.get("thread-project-assignments", {})
+            if not isinstance(assignments, dict):
+                return "Unexpected thread assignments schema. Update skipped."
+            if session_id in assignments and (not pid or assignments[session_id] != {"projectKind": "local", "projectId": pid}):
+                return "Conflicting project assignment. No local changes made."
+    except (OSError, ValueError, TypeError, sqlite3.Error, RecursionError) as exc:
         return f"Could not verify legacy project roots: {exc}"
     return None
 
@@ -905,8 +913,10 @@ def _ensure_global_state_sqlite_project(
         return None, False, None
 
     norm_key = _path_key(norm_path)
+    conn = None
     try:
         conn = sqlite3.connect(str(gs_db_path), timeout=3.0)
+        version = conn.execute("PRAGMA data_version").fetchone()
         cur = conn.cursor()
         cols = {r[1] for r in cur.execute('PRAGMA table_info("settings")')}
         if not {"scope", "key", "value"}.issubset(cols):
@@ -918,12 +928,12 @@ def _ensure_global_state_sqlite_project(
                 "SELECT value FROM settings WHERE scope = 'global' AND key = ?",
                 (key,),
             ).fetchone()
-            if not row or not isinstance(row[0], str):
+            if not row:
                 return default
-            try:
-                return json.loads(row[0])
-            except json.JSONDecodeError:
-                return default
+            value = json.loads(row[0])
+            if not isinstance(value, type(default)):
+                raise ValueError(f"Unexpected {key} schema.")
+            return value
 
         def _set_json(key: str, val: Any) -> None:
             encoded = json.dumps(val, ensure_ascii=False, separators=(",", ":"))
@@ -932,6 +942,8 @@ def _ensure_global_state_sqlite_project(
                 "ON CONFLICT(scope, key) DO UPDATE SET value = excluded.value",
                 (key, encoded),
             )
+            if _get_json(key, type(val)()) != val:
+                raise ValueError(f"Could not verify {key} update.")
 
         local_projects = _get_json("local-projects", {})
         if not isinstance(local_projects, dict):
@@ -967,13 +979,18 @@ def _ensure_global_state_sqlite_project(
         id_map_by_host = _get_json("app-server-project-id-by-legacy-project-id-by-host", {})
         if matched_legacy_pid and app_server_pid and isinstance(id_map_by_host, dict):
             host_key = next(
-                (k for k in id_map_by_host.keys() if isinstance(k, str) and k.lower().startswith("local:")),
+                (k for k in id_map_by_host if k.lower().startswith("local:")
+                 and _path_key(k[6:]) == _path_key(codex_home)),
                 f"local:{_norm_win_path(codex_home)}",
             )
             host_map = id_map_by_host.get(host_key)
-            if not isinstance(host_map, dict):
+            if host_key in id_map_by_host and not isinstance(host_map, dict):
+                return None, False, "Unexpected host mapping. Update skipped."
+            if host_map is None:
                 host_map = {}
                 id_map_by_host[host_key] = host_map
+            if matched_legacy_pid in host_map and host_map[matched_legacy_pid] != app_server_pid:
+                return None, False, "Conflicting host mapping. Update skipped."
             if host_map.get(matched_legacy_pid) != app_server_pid:
                 host_map[matched_legacy_pid] = app_server_pid
                 changed = True
@@ -984,6 +1001,8 @@ def _ensure_global_state_sqlite_project(
         if matched_legacy_pid and session_id:
             if isinstance(assignments, dict):
                 desired = {"projectKind": "local", "projectId": matched_legacy_pid}
+                if session_id in assignments and assignments[session_id] != desired:
+                    return None, False, "Conflicting SQLite project assignment. Update skipped."
                 if assignments.get(session_id) != desired:
                     assignments[session_id] = desired
                     changed = True
@@ -996,14 +1015,14 @@ def _ensure_global_state_sqlite_project(
 
         if changed:
             backup_path = gs_db_path.with_name(gs_db_path.name + ".agy-orbit.bak")
-            try:
-                bconn = sqlite3.connect(str(backup_path))
+            if backup_path.is_symlink():
+                return None, False, "Unexpected SQLite backup target. Update skipped."
+            with closing(sqlite3.connect(str(backup_path))) as bconn:
                 conn.backup(bconn)
-                bconn.close()
-            except sqlite3.Error:
-                pass
 
             cur.execute("BEGIN IMMEDIATE")
+            if conn.execute("PRAGMA data_version").fetchone() != version:
+                return None, False, "Desktop settings changed during synchronization. Please retry."
             _set_json("local-projects", local_projects)
             if isinstance(project_order, list):
                 _set_json("project-order", project_order)
@@ -1017,10 +1036,12 @@ def _ensure_global_state_sqlite_project(
                 _set_json("projectless-thread-ids", projectless)
             conn.commit()
 
-        conn.close()
         return matched_legacy_pid, created, None
-    except sqlite3.Error as exc:
+    except (sqlite3.Error, ValueError, TypeError, RecursionError) as exc:
         return None, False, f".codex-global-state.sqlite sync degraded: {exc}"
+    finally:
+        if conn is not None:
+            conn.close()
 
 
 def _ensure_global_state_project(
@@ -1037,6 +1058,7 @@ def _ensure_global_state_project(
         return None, False, None
 
     try:
+        expected = revision(gs_path)
         raw_text = gs_path.read_text(encoding="utf-8")
         data = json.loads(raw_text)
     except (OSError, json.JSONDecodeError) as exc:
@@ -1045,6 +1067,10 @@ def _ensure_global_state_project(
     if not isinstance(data, dict):
         return None, False, "Unexpected .codex-global-state.json root type."
 
+    for key, kind in (("local-projects", dict), ("project-order", list),
+                      ("thread-project-assignments", dict), ("projectless-thread-ids", list)):
+        if key in data and not isinstance(data[key], kind):
+            return None, False, f"Unexpected {key} schema in .codex-global-state.json."
     local_projects = data.get("local-projects")
     if local_projects is None:
         local_projects = {}
@@ -1082,6 +1108,8 @@ def _ensure_global_state_project(
             data["thread-project-assignments"] = assignments
         if isinstance(assignments, dict):
             desired = {"projectKind": "local", "projectId": matched_pid}
+            if session_id in assignments and assignments[session_id] != desired:
+                return None, False, "Conflicting JSON project assignment. Update skipped."
             if assignments.get(session_id) != desired:
                 assignments[session_id] = desired
                 changed = True
@@ -1092,13 +1120,12 @@ def _ensure_global_state_project(
 
     if changed:
         try:
-            backup_path = gs_path.with_name(gs_path.name + ".agy-orbit.bak")
-            shutil.copy2(gs_path, backup_path)
-            tmp_path = gs_path.with_name(f".{gs_path.name}.{uuid.uuid4().hex[:8]}.tmp")
-            tmp_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-            os.replace(tmp_path, gs_path)
+            data_bytes = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
+            replace_if_current(gs_path, expected, data_bytes, backup=True)
+            if gs_path.read_bytes() != data_bytes:
+                return None, False, "Could not verify .codex-global-state.json update."
         except OSError as exc:
-            return matched_pid, created, f"Failed to write .codex-global-state.json: {exc}"
+            return None, False, f"Failed to write .codex-global-state.json: {exc}"
 
     return matched_pid, created, None
 
@@ -1299,11 +1326,12 @@ def ensure_codex_project_and_bind(
                     row = db.execute("SELECT source FROM threads WHERE id=?", (session_id,)).fetchone()
                 db.close()
                 if row == ("vscode",):
+                    hidden = False
                     warnings = [w for w in warnings if not w.startswith("CLI conversation")]
             except sqlite3.Error:
                 pass
     if sync_sqlite:
-        issue = _check_legacy_roots(home, norm_path)
+        issue = _check_legacy_roots(home, norm_path, session_id)
         if issue:
             warnings.append(issue)
             sync_sqlite = False
@@ -1326,7 +1354,7 @@ def ensure_codex_project_and_bind(
     else:
         canonical_pid = rpc_pid
 
-    if sync_sqlite and not sq_warn and (sq_pid or not session_id):
+    if sync_sqlite and (sq_pid or (not session_id and not sq_warn)):
 
         gs_db_pid, gs_db_created, gs_db_warn = _ensure_global_state_sqlite_project(
             home / ".codex-global-state.sqlite",
@@ -1353,7 +1381,17 @@ def ensure_codex_project_and_bind(
 
     project_id = canonical_pid or gs_db_pid or gs_pid
     created = rpc_created or sq_created or gs_db_created or gs_created
-    local_bound = bool(sq_pid and not sq_warn and session_id)
+    local_bound = bool(sq_pid and session_id)
+    verified = bool((rpc_bound or local_bound) if session_id else project_id)
+    if title_sync and title_sync.get("warning"):
+        warnings.append(title_sync["warning"])
+    elif title_sync and not title_sync.get("synced"):
+        warnings.append("Thread title was not synchronized.")
+    if not verified and not warnings:
+        warnings.append("Could not verify a project binding.")
+    sqlite_synced = bool((sync_sqlite and sq_pid or promote_only and not hidden)
+                         and not any((sq_warn, gs_db_warn, gs_warn)))
+    status = "failed" if not verified else ("partial" if warnings else "ok")
 
     result: dict[str, Any] = {
         "workspace_dir": norm_path,
@@ -1364,7 +1402,8 @@ def ensure_codex_project_and_bind(
         "via_rpc": bool(rpc_pid),
         "rpc_verified": rpc_bound,
         "sync_mode": "compatibility" if compatibility else "standard",
-        "sqlite_synced": bool(sync_sqlite or promote_only),
+        "sqlite_synced": sqlite_synced,
+        "sync_status": status,
         "codex_desktop_running": desktop_running,
     }
     if title_sync is not None:

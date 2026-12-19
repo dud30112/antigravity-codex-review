@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'preact/hooks';
 import type { CleanupPayload, DoctorReport, ReviewSettings } from '../types';
 import { t, type Locale } from '../i18n';
+import { WorktreePreview } from './WorktreePreview';
 import { ConfirmModal } from './ConfirmModal';
 import { IconClose, IconRefresh, IconTrash } from './Icons';
 import { ModelPicker, effortsFor } from './ModelPicker';
@@ -10,7 +11,7 @@ interface SettingsModalProps {
   locale: Locale;
   settings: ReviewSettings;
   onSave: (patch: Partial<ReviewSettings>) => Promise<void>;
-  onPruneWorktrees: () => Promise<void>;
+  onPruneWorktrees: (paths:string[]) => Promise<void>;
   onClose: () => void;
 }
 
@@ -31,7 +32,14 @@ export function SettingsModal({ locale, settings, onRefresh, onSave, onPruneWork
   const [saving, setSaving] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [confirmPrune, setConfirmPrune] = useState(false);
-  const [pruning, setPruning] = useState(false);
+  const zh = locale.startsWith('zh');
+  const sections = zh ? ['常规','模型与路由','额度','项目','数据','关于'] :
+    ['General','Models','Quota','Projects','Data','About'];
+  const heading = (index:number) => <h4 class="settings-heading" id={'settings-section-'+index}>{sections[index]}</h4>;
+  const [draftCount] = useState(()=>{
+    try {return Object.keys(localStorage).filter(k=>/^review:(35|36):(pending|draft):/.test(k)).length;}
+    catch {return null;}
+  });
 
   const models = settings.available_models ?? [];
 
@@ -99,7 +107,12 @@ export function SettingsModal({ locale, settings, onRefresh, onSave, onPruneWork
             <IconClose />
           </button>
         </div>
+        <nav class="settings-nav">
+          {sections.map((name,index)=><button class="btn-ghost btn-xs" type="button" key={name}
+            onClick={()=>document.getElementById('settings-section-'+index)?.scrollIntoView({block:'start'})}>{name}</button>)}
+        </nav>
         <div class="modal-body form-grid">
+          {heading(0)}
           {errorMsg && <div class="error-banner">{errorMsg}</div>}
 
           <label class="field">
@@ -113,6 +126,7 @@ export function SettingsModal({ locale, settings, onRefresh, onSave, onPruneWork
             </select>
           </label>
 
+          {heading(1)}
           <label class="field">
             <span>{t(locale, 'routingMode')}</span>
             <select value={routingMode} onChange={(e) => setRoutingMode((e.target as HTMLSelectElement).value)}>
@@ -135,6 +149,7 @@ export function SettingsModal({ locale, settings, onRefresh, onSave, onPruneWork
             depthLabel={t(locale, 'upgradeDepth')} model={escalationModel} onModel={setEscalationModel}
             effort={valid(escalationModel, upgrade)} onEffort={setUpgrade} />
 
+          {heading(2)}
           <label class="field-row">
             <input
               type="checkbox"
@@ -170,6 +185,7 @@ export function SettingsModal({ locale, settings, onRefresh, onSave, onPruneWork
           {weekly && <label class="field">{t(locale,'guard7')}
             <input type="number" min={5} max={90} value={guard7} onInput={e=>setGuard7(Number(e.currentTarget.value))}/>
           </label>}
+          {heading(3)}
           <label class="field-row">
             <input type="checkbox" checked={desktop} onChange={e=>setDesktop(e.currentTarget.checked)}/>
             {t(locale,'syncProject')}
@@ -183,12 +199,17 @@ export function SettingsModal({ locale, settings, onRefresh, onSave, onPruneWork
             <span>{t(locale, 'syncSqlite')}</span>
           </label>
 
-          <div class="settings-divider" />
+          {heading(4)}
+          <div class="small muted">{zh?'本地草稿及待核对消息':'Local drafts and pending messages'} · {draftCount??'—'}</div>
+          <div class="small muted">{zh?'草稿以明文保存在本机，可在会话输入区清除。需要重建单条索引时，打开会话的「读取诊断」。':'Drafts use local plain text storage. Clear them in the composer. Rebuild individual indexes in reading diagnostics.'}</div>
           <div class="field-row-between">
             <button type="button" class="btn-danger-ghost btn-xs" onClick={() => setConfirmPrune(true)}>
               <IconTrash /> {t(locale, 'pruneWorktrees')}
             </button>
           </div>
+          {heading(5)}
+          <div class="small muted">Codex Review · 0.3.6</div>
+          <div class="small muted">{zh?'在主面板右上角打开环境诊断，检查 Codex CLI、账户和工作目录。':'Use diagnostics in the main toolbar to check the CLI, account and workspace.'}</div>
         </div>
         <div class="modal-foot">
           <button type="button" class="btn-ghost" onClick={onClose}>{t(locale, 'cancel')}</button>
@@ -198,24 +219,7 @@ export function SettingsModal({ locale, settings, onRefresh, onSave, onPruneWork
         </div>
       </div>
 
-      {confirmPrune && (
-        <ConfirmModal
-          locale={locale}
-          title={t(locale, 'pruneWorktrees')}
-          message={t(locale, 'confirmPruneWorktrees')}
-          busy={pruning}
-          onCancel={() => setConfirmPrune(false)}
-          onConfirm={async () => {
-            setPruning(true);
-            try {
-              await onPruneWorktrees();
-              setConfirmPrune(false);
-            } finally {
-              setPruning(false);
-            }
-          }}
-        />
-      )}
+      {confirmPrune && <WorktreePreview locale={locale} close={()=>setConfirmPrune(false)} execute={onPruneWorktrees}/>}
     </div>
   );
 }

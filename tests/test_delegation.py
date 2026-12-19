@@ -302,7 +302,9 @@ def test_delegate_cli_worktree_isolation_and_multi_turn_resume(
     assert summary1["round"] == 1
     assert summary1["isolation_mode"] == "worktree"
     assert summary1["command_count"] == 1
-    assert "round1.txt" in summary1["changed_files"]
+    assert summary1["changed_files"] == []  # No Codex file event, Git status alone is not attribution.
+    assert summary1["workspace_changes"] == ["round1.txt"]
+    assert summary1["preexisting_changes"] == []
     assert summary1["worktree_path"] is not None
     assert Path(summary1["worktree_path"]).is_dir()
     # Main working tree must remain untouched!
@@ -328,7 +330,9 @@ def test_delegate_cli_worktree_isolation_and_multi_turn_resume(
     assert summary2["round"] == 2
     assert summary2["isolation_mode"] == "worktree"
     assert summary2["worktree_path"] == summary1["worktree_path"]
-    assert "round2.txt" in summary2["changed_files"]
+    assert summary2["changed_files"] == []
+    assert summary2["workspace_changes"] == ["round2.txt"]
+    assert summary2["preexisting_changes"] == ["round1.txt"]
     assert not (repo_dir / "round2.txt").exists()
 
     # Verify DelegationStore persisted both rounds cleanly under session_id
@@ -339,6 +343,8 @@ def test_delegate_cli_worktree_isolation_and_multi_turn_resume(
     assert len(rec.rounds) == 2
     assert [r.round_index for r in rec.rounds] == [1, 2]
     assert rec.rounds[0].source_model == "Gemini 2.5 Pro"
+    assert rec.rounds[1].workspace_changes == ["round2.txt"]
+    assert rec.rounds[1].preexisting_changes == ["round1.txt"]
 
 
 @pytest.mark.parametrize("codex_available", [True, False])
@@ -1030,3 +1036,19 @@ def test_native_session_resume_snapshot(tmp_path, monkeypatch, changed):
     detail, _ = SessionStore(sessions, delegation_store=store).get_session_detail(sid)
     assert detail.summary.session_id == sid and len(detail.turns) == 2
     assert detail.turns[0].turn_id == "turn-001"
+
+
+def test_inherited_low_guard_is_reported_in_dispatch_summary(tmp_path, monkeypatch):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / ".codex"))
+    data_dir = tmp_path / "data"
+    settings = save_settings(data_dir, routing_mode="ask", default_model="base", escalation_model="up")
+    monkeypatch.setattr(delegate_cli, "query_codex_quota", lambda **kw: {"codex": {"primary": {"remaining_percent": 5}}})
+    fake = _create_fake_codex_cmd(tmp_path, "fake123")
+    code, summary = run_delegation(parse_args([
+        "--mode", "read-only", "--cwd", str(tmp_path), "--prompt", "guard",
+        "--data-dir", str(data_dir), "--codex-bin", str(fake), "--no-desktop-project-sync",
+        "--previous-model", "--model", "up", "--reasoning-effort", "low",
+    ]))
+    assert code == 0
+    assert summary["guardrail_triggered"] and "5-hour" in summary["guardrail_note"]
+    assert summary["model"] == settings.default_model and summary["reasoning_effort"] == "low"

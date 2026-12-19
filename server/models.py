@@ -9,7 +9,8 @@ from pydantic import BaseModel, Field
 SessionStatus = Literal["running", "completed", "aborted", "idle"]
 TurnStatus = Literal["running", "completed", "aborted", "idle"]
 IsolationMode = Literal["read-only", "worktree", "workspace-write"]
-DelegationStatus = Literal["running", "completed", "failed", "cancelled"]
+DelegationStatus = Literal["running", "completed", "failed", "cancelled", "cancelling", "stop_failed"]
+BUSY_STATES = frozenset({"running", "cancelling", "stop_failed"})
 
 
 class CommandRecord(BaseModel):
@@ -61,6 +62,8 @@ class DelegationRoundRecord(BaseModel):
     status: DelegationStatus = "running"
     pid: int | None = None
     child_pid: int | None = None
+    pid_identity: str | None = None
+    child_identity: str | None = None
     stderr_log_path: str | None = None
     full_output_path: str | None = None
     started_at: str
@@ -69,6 +72,8 @@ class DelegationRoundRecord(BaseModel):
     exit_code: int | None = None
     turn_id: str | None = None
     command_count: int = 0
+    workspace_changes: list[str] = Field(default_factory=list)
+    preexisting_changes: list[str] = Field(default_factory=list)
     changed_files: list[str] = Field(default_factory=list)
     final_message: str = ""
     error_summary: str | None = None
@@ -110,6 +115,8 @@ class TurnDetail(BaseModel):
     reasoning_summaries: list[str] = Field(default_factory=list)
     assistant_messages: list[AssistantBlock] = Field(default_factory=list)
     commands: list[CommandRecord] = Field(default_factory=list)
+    workspace_changes: list[str] = Field(default_factory=list)
+    preexisting_changes: list[str] = Field(default_factory=list)
     changed_files: list[FileChangeRecord] = Field(default_factory=list)
     command_count: int = 0
     changed_file_count: int = 0
@@ -120,6 +127,8 @@ class TurnDetail(BaseModel):
 
 
 class SessionSummary(BaseModel):
+    execution_dir: str | None = None
+    match_round: int | None = None
     mixed: bool = False
     session_id: str
     title: str

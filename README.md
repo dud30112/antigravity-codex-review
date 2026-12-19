@@ -1,8 +1,18 @@
-# Codex Review 0.3.5
+# Codex Review 0.3.6
 
 [简体中文使用与维护说明](./README.zh-CN.md)
 
 Review code, math and documents in Antigravity, delegate implementation tasks and manage local Codex sessions from the same Preact panel.
+
+## Changes in 0.3.6
+
+- Project changes close mismatched conversations. Native follow-ups display their execution directory and use the latest recognized sandbox. Unknown and unrestricted policies fall back to read-only. Switching to workspace write requires confirmation. Automatic sync leaves sidebar sections unchanged.
+- Waiting and uncertain threads stay protected. Cancellation checks process identity and exit, with a retry on failure. Session deletion keeps worktrees and outputs by default. Batch deletion keeps them too. Retained logs and outputs remain subject to normal retention limits. Preview and select only clean, merged, verified worktrees.
+- Plus/Pro plan mismatches and empty quota windows trigger a fresh check. Invalid samples cannot drive downgrades. Route preview and execution share model selection and preserve supported manual effort choices.
+- New drafts belong to their project. Follow-up drafts retain the revision and turn count used for composing. Resolve conflicts across panels, check new turns before sending and use request receipts after timeouts. Local drafts are plain text.
+- Mixed-format turns are parsed individually. Versioned caches invalidate on parser changes. Cancellable searches reuse file summaries and in-memory hit locations. Jump to an older matching turn and navigate loaded hits. Cold histories may require an initial scan.
+- Overlapping Review writers are blocked. Mixed reads and writes show a warning. Opt into an availability reminder and retry manually. Desktop does not share this lock. Git status and file metadata distinguish concurrent changes and prior edits from event-confirmed changes, without identifying other writers.
+- Follow completion notices and use reading diagnostics to copy the last prompt, prepare a new task, open the workspace or retry project sync. Compatibility updates check rollout identity, completion and file revision. Settings have grouped navigation.
 
 ## Changes in 0.3.5
 
@@ -62,6 +72,7 @@ cd ui
 npm ci
 npm run typecheck
 npm run build
+npm run check:dist
 cd ..
 ```
 
@@ -81,3 +92,4 @@ Inspired by and refactored from [LIU423/agy-codex-orbit](https://github.com/LIU4
 Optional browser regression with Chrome and playwright-core available to Node. The mock host sends no Codex tasks.
 
     node tests/review_browser.cjs
+    node tests/review_browser36.cjs

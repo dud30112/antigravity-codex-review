@@ -15,12 +15,21 @@ export function clipText(text: string, limit: number, suffix = "…"): string {
   return text;
 }
 
-export function activity(s: SessionSummary, now = Date.now()): string {
+export function activity(s: SessionSummary, now = Date.now(), locale="zh-CN"): string {
   const phase = s.activity || s.status;
+  if (!locale.startsWith("zh")) {
+    const info:Record<string,string>={waiting:"Waiting for input",unknown:"Check status",cancelling:"Stopping",
+      stop_failed:"Stop failed",failed:"Failed",cancelled:"Cancelled",aborted:"Interrupted",idle:"Idle",
+      completed:"Completed",running:"Running",command:"Executing",starting:"Starting",queued:"Queued"};
+    return info[phase]||phase;
+  }
   const elapsed = now - Date.parse(s.updated_at || "");
   if (["waiting", "running", "command", "queued", "starting"].includes(phase) && elapsed >= 600_000)
     return phase === "waiting" ? "等待输入" : "长时间无输出";
   switch (phase) {
+    case "cancelling": return "正在停止";
+    case "stop_failed": return "停止失败";
+    case "unknown": return "状态待确认";
     case "queued": return "排队中";
     case "starting": return "启动中";
     case "waiting": return "等待输入";

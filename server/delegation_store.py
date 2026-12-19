@@ -6,7 +6,6 @@ import ctypes
 import errno
 import json
 import os
-import shutil
 import stat
 import subprocess
 import sys
@@ -16,6 +15,8 @@ from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
 
+from server.execution import process_identity, serialize_record
+from server.models import BUSY_STATES
 from server.command_output import decode_output
 from server.models import (
     DelegationRoundRecord,
@@ -279,7 +280,7 @@ class DelegationStore:
     def _reconcile_liveness(self, record: DelegationSessionRecord) -> DelegationSessionRecord:
         dead_run_ids: list[str] = []
         for rnd in record.rounds:
-            if rnd.status == "running":
+            if rnd.status in BUSY_STATES:
                 if rnd.pid is None and rnd.child_pid is None:
                     # App runs are visible before the wrapper has registered its PID.
                     with suppress(ValueError):
@@ -312,10 +313,10 @@ class DelegationStore:
         changed = False
         dead_set = set(dead_run_ids)
         for rnd in fresh.rounds:
-            if rnd.run_id in dead_set and rnd.status == "running":
+            if rnd.run_id in dead_set and rnd.status in BUSY_STATES:
                 if is_process_alive(rnd.child_pid) or is_process_alive(rnd.pid):
                     continue
-                rnd.status = "failed"
+                rnd.status = "failed" if rnd.status == "running" else "cancelled"
                 rnd.ended_at = rnd.ended_at or utc_now_iso()
                 if not rnd.error_summary:
                     stderr_tail = _read_stderr_tail(rnd.stderr_log_path, logs_dir=self.logs_dir)
@@ -405,7 +406,7 @@ class DelegationStore:
                 model=model,
                 reasoning_effort=reasoning_effort,
                 status="running",
-                pid=pid,
+                pid=pid, pid_identity=process_identity(pid),
                 stderr_log_path=stderr_log_path,
                 started_at=now,
             )
@@ -416,6 +417,7 @@ class DelegationStore:
                 existing.worktree_path = eff_worktree
             if eff_branch:
                 existing.worktree_branch = eff_branch
+            existing.workspace_dir = rnd.workspace_dir
             existing.isolation_mode = isolation_mode
             self._save(existing)
             return existing, rnd
@@ -434,7 +436,7 @@ class DelegationStore:
             model=model,
             reasoning_effort=reasoning_effort,
             status="running",
-            pid=pid,
+            pid=pid, pid_identity=process_identity(pid),
             stderr_log_path=stderr_log_path,
             started_at=now,
         )
@@ -452,6 +454,7 @@ class DelegationStore:
         self._save(record)
         return record, rnd
 
+    @serialize_record
     def bind_session_id(self, run_id: str, session_id: str) -> DelegationSessionRecord | None:
         if not session_id:
             return None
@@ -492,6 +495,7 @@ class DelegationStore:
                 pass
         return current
 
+    @serialize_record
     def update_round(
         self,
         run_id: str,
@@ -508,6 +512,8 @@ class DelegationStore:
         duration_ms: int | None = None,
         command_count: int | None = None,
         changed_files: list[str] | None = None,
+        workspace_changes: list[str] | None = None,
+        preexisting_changes: list[str] | None = None,
         final_message: str | None = None,
         error_summary: str | None = None,
         error_code: str | None = None,
@@ -522,9 +528,19 @@ class DelegationStore:
         if target_round is None:
             return None
 
+        if target_round.status in ("cancelling", "stop_failed", "cancelled") and status in ("completed", "failed"):
+            status, ended, error_summary = None, False, None
+        if status in ("cancelling", "stop_failed") and target_round.status not in BUSY_STATES:
+            return rec
+        if workspace_changes is not None:
+            target_round.workspace_changes = workspace_changes
+        if preexisting_changes is not None:
+            target_round.preexisting_changes = preexisting_changes
         if pid is not None:
+            target_round.pid_identity = process_identity(pid)
             target_round.pid = pid
         if child_pid is not None:
+            target_round.child_identity = process_identity(child_pid)
             target_round.child_pid = child_pid
         if model is not None:
             target_round.model = model
@@ -577,7 +593,7 @@ class DelegationStore:
         rec = self._find_record(session_or_record_id, verify_liveness=True)
         if rec is None:
             return None
-        if archived and any(rnd.status == "running" for rnd in rec.rounds):
+        if archived and any(rnd.status in BUSY_STATES for rnd in rec.rounds):
             raise ValueError("Cannot archive a session while a task is running.")
         rec.archived = bool(archived)
         rec.archived_at = utc_now_iso() if archived else None
@@ -602,23 +618,21 @@ class DelegationStore:
         except (OSError, RuntimeError, ValueError):
             return False
 
-    def delete_record(self, session_or_record_id: str) -> dict[str, object]:
+    def delete_record(self, session_or_record_id: str, *, remove_worktree=False, remove_outputs=False) -> dict[str, object]:
         rec = self._find_record(session_or_record_id, verify_liveness=True)
         if rec is None:
             return {"found": False, "deleted": False, "removed_outputs": 0, "worktree_warning": None}
-        if any(rnd.status == "running" for rnd in rec.rounds):
+        if any(rnd.status in BUSY_STATES for rnd in rec.rounds):
             raise ValueError("Cannot delete a session while a task is running.")
 
         worktree_warning: str | None = None
-        if rec.worktree_path:
+        if remove_worktree and rec.worktree_path:
             wt_res = remove_session_worktree(self, rec.session_id or rec.record_id)
-            if not wt_res.get("removed") and wt_res.get("error"):
-                worktree_warning = str(wt_res["error"])
-            elif wt_res.get("error"):
+            if wt_res.get("error"):
                 worktree_warning = str(wt_res["error"])
 
         removed_outputs = 0
-        for rnd in rec.rounds:
+        for rnd in rec.rounds if remove_outputs else ():
             if self._safe_unlink_within(rnd.full_output_path, self.outputs_dir):
                 removed_outputs += 1
             self._safe_unlink_within(rnd.stderr_log_path, self.logs_dir)
@@ -644,86 +658,34 @@ class DelegationStore:
         }
 
 
-def _remove_git_worktree(path: Path, workspace_dir: str | None) -> str | None:
-    remove_args = ["worktree", "remove", "--force", "--", str(path)]
-    workspace = Path(workspace_dir) if workspace_dir else None
-    linked = (path / ".git").is_file()
+def _worktree_check(path: Path, workspace: str | None) -> tuple[str, int]:
+    if not workspace or not (path / ".git").is_file():
+        return "unknown", 0
     try:
-        if workspace and workspace.is_dir():
-            result = run_git(workspace, remove_args)
-            if result.returncode == 0:
-                return None
-            if linked:
-                workspace_error = (result.stderr or result.stdout).strip()
-            else:
-                return None
-        else:
-            workspace_error = ""
+        status = run_git(path, ["status", "--porcelain", "--untracked-files=all", "--ignored=matching"])
+        if status.returncode:
+            return "unknown", 0
+        if status.stdout.strip():
+            return "dirty", len(status.stdout.splitlines())
+        head = run_git(path, ["rev-parse", "--verify", "HEAD"])
+        if head.returncode or not head.stdout.strip():
+            return "unknown", 0
+        merged = run_git(Path(workspace), ["merge-base", "--is-ancestor", head.stdout.strip(), "HEAD"])
+        if merged.returncode:
+            return ("unmerged" if merged.returncode == 1 else "unknown"), 0
+        return "clean", 0
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return "unknown", 0
 
-        if not linked:
-            return None
 
-        # Recover the parent repository for an orphaned worktree or a moved workspace.
-        common = run_git(path, ["rev-parse", "--path-format=absolute", "--git-common-dir"])
-        git_dir = Path(common.stdout.strip())
-        if common.returncode or not git_dir.is_absolute() or git_dir.is_relative_to(path):
-            return workspace_error or (common.stderr or common.stdout).strip() or "Cannot find the parent Git repository."
-
-        result = run_git(git_dir.parent, ["--git-dir", str(git_dir), *remove_args])
-        if result.returncode:
-            return (result.stderr or result.stdout).strip() or "Git worktree removal failed."
-    except (OSError, subprocess.SubprocessError, ValueError) as exc:
-        if linked:
-            return str(exc)
+def _remove_git_worktree(path: Path, workspace: str | None) -> str | None:
+    status, _ = _worktree_check(path, workspace)
+    if status != "clean" or not workspace:
+        return f"Worktree retained ({status})."
+    result = run_git(Path(workspace), ["worktree", "remove", "--", str(path)])
+    if result.returncode or path.exists():
+        return (result.stderr or result.stdout).strip() or "Git worktree removal failed."
     return None
-
-
-def _safe_rmtree_directory(target: Path) -> None:
-    """Remove a managed directory safely without traversing internal symlinks or Windows junctions."""
-    if _is_reparse_or_symlink(target):
-        raise RuntimeError(f"{target}: Directory is a symlink or junction.")
-
-    # Pre-unlink any internal symlinks/junctions so Python 3.11 Windows `shutil.rmtree` cannot traverse them.
-    stack = [target]
-    while stack:
-        current = stack.pop()
-        try:
-            with os.scandir(current) as it:
-                entries = list(it)
-        except OSError:
-            continue
-        for entry in entries:
-            entry_path = Path(entry.path)
-            if _is_reparse_or_symlink(entry_path):
-                try:
-                    entry_path.unlink()
-                except OSError:
-                    entry_path.rmdir()
-            elif entry.is_dir(follow_symlinks=False):
-                stack.append(entry_path)
-
-    def _chmod_writable(path_str: str) -> None:
-        with suppress(OSError):
-            p = Path(path_str)
-            if _is_reparse_or_symlink(p):
-                return
-            if os.name != "nt" and p.is_dir():
-                os.chmod(path_str, stat.S_IRWXU)
-            else:
-                os.chmod(path_str, stat.S_IWRITE | stat.S_IREAD)
-
-    if sys.version_info >= (3, 12):
-        def _on_rm_exc(func, path_str: str, _exc: BaseException) -> None:
-            _chmod_writable(path_str)
-            func(path_str)
-
-        shutil.rmtree(target, onexc=_on_rm_exc)
-    else:
-        def _on_rm_error(func, path_str: str, _exc_info) -> None:
-            _chmod_writable(path_str)
-            func(path_str)
-
-        shutil.rmtree(target, onerror=_on_rm_error)
 
 
 def _clear_worktree_metadata(store: DelegationStore, removed_paths: set[Path]) -> None:
@@ -731,7 +693,7 @@ def _clear_worktree_metadata(store: DelegationStore, removed_paths: set[Path]) -
         return
     removed_keys = {os.path.normcase(str(p)) for p in removed_paths}
     for rec in store.load_all(verify_liveness=False):
-        if any(rnd.status == "running" for rnd in rec.rounds):
+        if any(rnd.status in BUSY_STATES for rnd in rec.rounds):
             continue
         changed = False
         if rec.worktree_path:
@@ -752,9 +714,12 @@ def _clear_worktree_metadata(store: DelegationStore, removed_paths: set[Path]) -
                 store._save(rec)
 
 
-def prune_idle_worktrees(store: DelegationStore) -> dict[str, list[str]]:
+def prune_idle_worktrees(store: DelegationStore, *, preview=False, paths: list[str] | None = None) -> dict:
     """Remove idle worktree directories from the plugin's managed worktree root."""
     result: dict[str, list[str]] = {"removed": [], "skipped_running": [], "errors": []}
+    if preview:
+        result["items"] = []
+    selection = set(paths) if paths is not None else None
     root = store.worktrees_dir
     try:
         if _is_reparse_or_symlink(root) or root.resolve(strict=True) != root:
@@ -763,17 +728,17 @@ def prune_idle_worktrees(store: DelegationStore) -> dict[str, list[str]]:
         candidates = sorted(root.iterdir())
     except FileNotFoundError:
         return result
-    except (OSError, RuntimeError) as exc:
+    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
         result["errors"].append(f"{root}: {exc}")
         return result
 
     workspaces: dict[Path, str] = {}
     running: set[Path] = set()
     for record in store.load_all(verify_liveness=False):
-        paths = [(record.worktree_path, record.workspace_dir)]
-        paths.extend((round_record.worktree_path, round_record.workspace_dir) for round_record in record.rounds)
-        active = any(round_record.status == "running" for round_record in record.rounds)
-        for raw_path, workspace in paths:
+        references = [(record.worktree_path, record.workspace_dir)]
+        references.extend((round_record.worktree_path, round_record.workspace_dir) for round_record in record.rounds)
+        active = any(round_record.status in BUSY_STATES for round_record in record.rounds)
+        for raw_path, workspace in references:
             if not raw_path:
                 continue
             try:
@@ -793,24 +758,29 @@ def prune_idle_worktrees(store: DelegationStore) -> dict[str, list[str]]:
             if _is_reparse_or_symlink(path) or path.resolve(strict=True) != path:
                 result["errors"].append(f"{path}: Worktree directory resolves outside its managed path.")
                 continue
-            if path in running:
-                result["skipped_running"].append(str(path))
+            if selection is not None and str(path) not in selection:
                 continue
-
-            git_error = _remove_git_worktree(path, workspaces.get(path))
-            if path.is_dir():
-                if _is_reparse_or_symlink(path) or path.resolve(strict=True) != path:
-                    raise RuntimeError("Worktree directory resolves outside its managed path.")
-                _safe_rmtree_directory(path)
-            result["removed"].append(str(path))
-            removed_resolved.add(path.resolve(strict=False))
-            if git_error:
-                result["errors"].append(f"{path}: {git_error}")
+            status, count = ("running", 0) if path in running else _worktree_check(path, workspaces.get(path))
+            if preview:
+                result["items"].append({"path": str(path), "status": status, "changes": count})
+                continue
+            if status == "running":
+                result["skipped_running"].append(str(path))
+            elif status != "clean":
+                result.setdefault("protected", []).append(str(path))
+            else:
+                git_error = _remove_git_worktree(path, workspaces.get(path))
+                if git_error:
+                    result["errors"].append(f"{path}: {git_error}")
+                else:
+                    result["removed"].append(str(path))
+                    removed_resolved.add(path)
         except FileNotFoundError:
             continue
-        except (OSError, RuntimeError) as exc:
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
             result["errors"].append(f"{path}: {exc}")
-    _clear_worktree_metadata(store, removed_resolved)
+    if removed_resolved:
+        _clear_worktree_metadata(store, removed_resolved)
     return result
 
 
@@ -1015,7 +985,7 @@ def remove_session_worktree(store: DelegationStore, session_id: str) -> dict[str
     rec = store.get_by_session_id(session_id, verify_liveness=True)
     if rec is None:
         return {"removed": False, "error": "Session delegation record not found."}
-    if any(rnd.status == "running" for rnd in rec.rounds):
+    if any(rnd.status in BUSY_STATES for rnd in rec.rounds):
         return {
             "removed": False,
             "worktree_path": rec.worktree_path,
@@ -1046,15 +1016,9 @@ def remove_session_worktree(store: DelegationStore, session_id: str) -> dict[str
 
     try:
         git_error = _remove_git_worktree(wt_path, rec.workspace_dir)
-        if wt_path.is_dir():
-            if _is_reparse_or_symlink(wt_path):
-                return {
-                    "removed": False,
-                    "worktree_path": str(wt_path),
-                    "error": "Worktree directory resolves outside its managed path.",
-                }
-            _safe_rmtree_directory(wt_path)
-    except (OSError, RuntimeError) as exc:
+        if git_error:
+            return {"removed": False, "worktree_path": str(wt_path), "error": git_error}
+    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
         return {"removed": False, "worktree_path": str(wt_path), "error": str(exc)}
 
     removed_str = str(wt_path)
