@@ -497,3 +497,20 @@ def test_weekly_guardrail_is_opt_in(tmp_path):
         settings = save_settings(tmp_path, weekly_guardrail=enabled, quota_warn_7d=15, quota_guardrail_enabled=False)
         result = delegate_cli._resolve_settings_route(settings, "silent_best", "complex", "read-only", weekly=4)
         assert result.guardrail_triggered is enabled
+
+
+def test_independent_model_efforts(tmp_path):
+    save_settings(tmp_path, reasoning_effort="low")
+    assert load_settings(tmp_path).effort_for_model(MODEL_ASTRA) == "low"
+    save_settings(tmp_path, escalation_effort="high")
+    settings = load_settings(tmp_path)
+    route = delegate_cli._resolve_settings_route
+    assert route(settings, "silent_best", "complex", "read-only").reasoning_effort == "high"
+    assert route(settings, "silent_best", "complex", "read-only", 1).reasoning_effort == "low"
+    ask = route(settings, "ask", "complex", "read-only")
+    assert (ask.recommended_effort, ask.fallback_effort) == ("high", "low")
+    assert route(settings, "ask", "complex", "read-only", None, "medium").recommended_effort == "medium"
+    settings = save_settings(tmp_path, escalation_effort="auto")
+    assert route(settings, "silent_best", "complex", "read-only").reasoning_effort == "xhigh"
+    with pytest.raises(ValueError):
+        save_settings(tmp_path, escalation_effort="bogus")

@@ -43,7 +43,7 @@ def test_mcp_app_metadata_and_zero_token_visibility(tmp_path: Path, monkeypatch)
         html_path=fake_html,
         data_dir=tmp_path / "plugin-data",
     )
-    assert server.version == "0.3.0"
+    assert server.version == "0.3.3"
 
     async def _verify() -> None:
         tools = await server.list_tools()
@@ -725,6 +725,8 @@ def test_app_settings_diagnostics_and_pruning(tmp_path: Path, monkeypatch: pytes
 
     async def verify() -> None:
         initial = (await server.call_tool("review_get_settings", {})).structured_content
+        refreshed = await server.call_tool("review_get_settings", {"refresh_models": True})
+        assert refreshed.structured_content == initial
         assert initial["default_model"] == MODEL_SOL
         assert initial["escalation_model"] == MODEL_ASTRA
         assert initial["reasoning_effort"] == "auto"
@@ -735,6 +737,7 @@ def test_app_settings_diagnostics_and_pruning(tmp_path: Path, monkeypatch: pytes
             "ui_locale": "ja-JP",
             "default_model": "custom-sol",
             "escalation_model": "custom-astra",
+            "escalation_effort": "medium",
             "quota_guardrail_enabled": False,
             "quota_guardrail_threshold_pct": 35,
             "reasoning_effort": " HIGH ",
@@ -1186,5 +1189,31 @@ def test_archive_unarchive_delete_desktop_sync_and_invalid_cleanup(
         assert del_arch["ok"] is True and del_arch["deleted"] is True
         assert not desktop_arch_file.exists()
         assert dstore.get_by_session_id(desktop_arch_sid) is None
+
+    asyncio.run(verify())
+
+
+def test_manual_quota_during_warm_cache_read_requires_one_live_query(tmp_path, monkeypatch):
+    started, release = threading.Event(), threading.Event()
+    calls = []
+
+    def query(**kw):
+        calls.append(kw["use_cache"])
+        if kw["use_cache"]:
+            started.set()
+            assert release.wait(5)
+            return _quota("recent_cache")
+        return _quota("app_server")
+
+    monkeypatch.setattr("server.main.query_codex_quota", query)
+    server = create_server(sessions_dir=tmp_path / "sessions", data_dir=tmp_path / "data", warmup=True)
+
+    async def verify():
+        assert started.wait(3)
+        reads = [asyncio.create_task(server.call_tool("review_get_quota", {"force_refresh": True})) for _ in range(2)]
+        await asyncio.sleep(0.1)
+        release.set()
+        assert all(r.structured_content == _quota("app_server") for r in await asyncio.gather(*reads))
+        assert calls == [True, False]
 
     asyncio.run(verify())

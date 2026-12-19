@@ -635,3 +635,15 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
   .composer-opts {flex-wrap:wrap; min-width:0}
   .detail-head {max-height:28vh;overflow:auto}
 }
+
+.model-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(128px, 34%); gap: 10px; align-items: start; }
+.model-row .field, .model-menu input { min-width: 0; }
+.model-trigger, .model-list button { display: flex; align-items: center; justify-content: space-between; gap: 6px; width: 100%; padding: 6px 9px; font: inherit; color: var(--fg-0); text-align: left; overflow-wrap: anywhere; }
+.model-trigger, .model-menu { background: var(--bg-0); border: 1px solid var(--bd-0); border-radius: 7px; }
+.model-menu { padding: 4px; }
+.model-menu input { width: 100%; }
+.model-list { max-height: 230px; overflow-y: auto; }
+.model-list button { background: transparent; border: none; border-radius: 4px; }
+.model-list button:hover, .model-list button[aria-pressed=true] { background: var(--accent-bg); color: var(--accent); }
+.model-tools { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+@media (max-width: 460px) { .model-row { grid-template-columns: minmax(0,1fr); gap: 6px; } }

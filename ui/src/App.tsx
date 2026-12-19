@@ -1,3 +1,4 @@
+import { effortLabel, effortsFor } from './components/ModelPicker';
 import { Quota } from './components/Quota';
 import { SessionList } from './components/SessionList';
 import { activity, clipText, readSet, saveSet } from './sessionView';
@@ -120,7 +121,11 @@ export function App() {
   const [order, setOrder] = useState('project');
   const listSeq = useRef(0);
   const loadedCount = useRef(25);
-  const [syncError, setSyncError] = useState(false);
+  const listBusy = useRef(false);
+  const [listError, setListError] = useState(false);
+  const [detailError, setDetailError] = useState(false);
+  const [finished, setFinished] = useState(0);
+  const activeIds = useRef(new Set<string>());
 
   // Filters
   const [query, setQuery] = useState('');
@@ -137,11 +142,13 @@ export function App() {
   const metaTsRef = useRef<string>('');
   const cursorRef = useRef<number>(0);
   const draftsRef = useRef<Record<string, string>>({});
+  const promptRef = useRef('');
   const hostInitReceivedRef = useRef(false);
   const userSelectedRef = useRef(false);
 
   // Composer state
   const [prompt, setPrompt] = useState('');
+  promptRef.current = prompt;
   const [selectedModel, setSelectedModel] = useState('');
   const [selectedEffort, setSelectedEffort] = useState('auto');
   const [webSearch, setWebSearch] = useState(false);
@@ -205,6 +212,7 @@ export function App() {
   // Migrate temporary run_id -> canonical session_id seamlessly (fixes M3)
   const migrateSessionId = useCallback((oldId: string, newId: string) => {
     if (!oldId || !newId || oldId === newId) return;
+    if (activeIds.current.delete(oldId)) activeIds.current.add(newId);
     setPinned(prev => {
       if (!prev.has(oldId)) return prev;
       const ids = new Set(prev);
@@ -227,6 +235,11 @@ export function App() {
   }, []);
 
   const applyBootstrapPayload = useCallback((p: BootstrapPayload) => {
+    loadedCount.current = Math.max(25, p.sessions?.length || 0);
+    listSeq.current++;
+    listBusy.current = false;
+    setLoadingList(false);
+    setListError(false);
     setSessions(dedupeSessions(p.sessions ?? []));
     setProjects(p.projects ?? []);
     setHasMore(Boolean(p.has_more));
@@ -246,6 +259,8 @@ export function App() {
       append?: boolean;
       silent?: boolean;
     }) => {
+      if (opts?.silent && listBusy.current) return;
+      listBusy.current = true;
       const seq = ++listSeq.current;
       if (!opts?.silent) setLoadingList(true);
       try {
@@ -254,33 +269,35 @@ export function App() {
         const status = opts?.status ?? (filterMode === 'all' || filterMode === 'archived' ? '' : filterMode);
         const proj = opts?.projectDir ?? projectFilter;
         const offset = opts?.offset ?? 0;
-        const res = await mcpBridge.callTool<BootstrapPayload>('review_list_sessions', {
-          query: q,
-          limit: opts?.silent ? loadedCount.current : 25,
-          offset,
-          archived: arch,
-          project_dir: proj,
-          status,
-        });
-        if (seq !== listSeq.current) return;
-        loadedCount.current = Math.max(25, offset + res.sessions.length);
-        setSessions((prev) =>
-          opts?.append
-            ? dedupeSessions([...prev, ...(res.sessions ?? [])])
-            : dedupeSessions(res.sessions ?? [])
-        );
+        const target = opts?.silent ? loadedCount.current : 25;
+        const rows: SessionSummary[] = [];
+        let res: BootstrapPayload;
+        let pins: SessionSummary[] = [];
+        do {
+          res = await mcpBridge.callTool<BootstrapPayload>('review_list_sessions', {
+            query: q, limit: Math.min(200, target - rows.length), offset: offset + rows.length,
+            archived: arch, project_dir: proj, status,
+            pinned_ids: !offset && !rows.length ? Array.from(pinned) : [],
+          });
+          if (seq !== listSeq.current) return;
+          if (!rows.length) pins = res.pinned_sessions ?? [];
+          rows.push(...res.sessions);
+        } while (res.has_more && res.sessions.length && rows.length < target);
+        loadedCount.current = Math.max(25, offset + rows.length);
+        setSessions(prev => dedupeSessions([...(opts?.append ? prev : []), ...rows, ...pins]));
         if (!arch && res.projects) setProjects(res.projects);
         setHasMore(Boolean(res.has_more));
         setArchivedCount(res.archived_count ?? 0);
-        setSyncError(false);
+        setListError(false);
       } catch (err) {
+        if (seq !== listSeq.current) return;
         if (!opts?.silent) showToast(String(err));
-        else setSyncError(true);
+        setListError(true);
       } finally {
-        if (seq === listSeq.current) setLoadingList(false);
+        if (seq === listSeq.current) { listBusy.current = false; setLoadingList(false); }
       }
     },
-    [query, filterMode, projectFilter, showToast]
+    [query, filterMode, projectFilter, showToast, pinned]
   );
 
   const loadDetail = useCallback(
@@ -308,11 +325,12 @@ export function App() {
           setDetail(res.detail);
           metaTsRef.current = res.meta_ts || '';
           cursorRef.current = res.detail.cursor || 0;
-          setSyncError(false);
-        }
+          setDetailError(false);
+        } else setDetailError(true);
       } catch (err) {
+        if (reqSeq !== detailReqSeqRef.current) return;
         if (!silent) showToast(String(err));
-        else setSyncError(true);
+        setDetailError(true);
       } finally {
         if (!silent && reqSeq === detailReqSeqRef.current) setLoadingDetail(false);
       }
@@ -349,7 +367,13 @@ export function App() {
     const handleOpenResult = (sc: OpenToolResult) => {
       if (!mounted) return;
       hostInitReceivedRef.current = true;
-      if (sc.preferred_workspace) setPreferred(sc.preferred_workspace);
+      setPreferred(sc.preferred_workspace || '');
+      if (sc.preferred_workspace) {
+        setProjectFilter(sc.preferred_workspace);
+        setFilterMode('all');
+        setQuery(sc.initial_query || '');
+        userSelectedRef.current = false;
+      }
       if (sc.initial_query) setQuery(sc.initial_query);
       if (sc.initial_payload) {
         applyBootstrapPayload(sc.initial_payload);
@@ -357,6 +381,18 @@ export function App() {
       if (!userSelectedRef.current) {
         const targetSid =
           sc.initial_session_id || sc.initial_payload?.sessions?.[0]?.session_id || null;
+        if (sc.preferred_workspace && selectedIdRef.current !== targetSid) {
+          if (selectedIdRef.current) draftsRef.current[selectedIdRef.current] = promptRef.current;
+          detailReqSeqRef.current++;
+          selectedIdRef.current = null;
+          setSelectedId(null);
+          setDetail(null);
+          setDetailError(false);
+          setLoadingDetail(false);
+          setPrompt(targetSid ? draftsRef.current[targetSid] || '' : '');
+          metaTsRef.current = '';
+          cursorRef.current = 0;
+        }
         if (targetSid) {
           selectedIdRef.current = targetSid;
           setSelectedId(targetSid);
@@ -395,6 +431,10 @@ export function App() {
     };
   }, [applyBootstrapPayload, loadDetail]);
 
+  useEffect(() => {
+    if (ready && pinned.size) void loadSessions({ silent: true });
+  }, [ready, pinned]);
+
   // Debounced server-side search & filter refresh
   const searchMounted = useRef(false);
   useEffect(() => {
@@ -427,6 +467,7 @@ export function App() {
     let active = true;
     let timer: number | null = null;
     let consecutiveFailures = 0;
+    let polling = false;
 
     const nextInterval = () => {
       const base =
@@ -441,7 +482,8 @@ export function App() {
     };
 
     const tick = async () => {
-      if (!active) return;
+      if (!active || polling) return;
+      polling = true;
       if (!document.hidden) {
         try {
           const curSid = selectedIdRef.current;
@@ -456,6 +498,7 @@ export function App() {
               after_meta_ts: metaTsRef.current,
             });
             if (!active) return;
+            if (selectedIdRef.current === curSid && !res.found) throw new Error('Session not found');
             if (selectedIdRef.current === curSid && res.found && res.delta) {
               const canonical = res.delta.summary?.session_id || res.delta.session_id;
               if (canonical && canonical !== curSid) {
@@ -474,17 +517,14 @@ export function App() {
               }
             }
           }
-          // Periodically refresh session list so external/background sessions stay live
-          if (!isSelectedRunning) {
-            await loadSessions({ offset: 0, append: false, silent: true });
-          }
           consecutiveFailures = 0;
-          setSyncError(false);
+          setDetailError(false);
         } catch {
           consecutiveFailures++;
-          if (consecutiveFailures >= 2) setSyncError(true);
+          if (consecutiveFailures >= 2) setDetailError(true);
         }
       }
+      polling = false;
       if (active) {
         timer = window.setTimeout(tick, nextInterval());
       }
@@ -505,7 +545,49 @@ export function App() {
       if (timer) window.clearTimeout(timer);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [isSelectedRunning, hasAnyRunning, loadSessions, migrateSessionId]);
+  }, [isSelectedRunning, hasAnyRunning, migrateSessionId]);
+
+  useEffect(() => {
+    if (!detail || sessions.some(row => row.session_id === detail.summary.session_id)) return;
+    if (isSelectedRunning) activeIds.current.add(detail.summary.session_id);
+    else if (activeIds.current.delete(detail.summary.session_id)) setFinished(n => n + 1);
+  }, [detail, isSelectedRunning, sessions]);
+
+  useEffect(() => {
+    let completed = false;
+    for (const row of sessions) {
+      const id = row.session_id;
+      if (row.status === 'running' || row.active_run_id) activeIds.current.add(id);
+      else if (activeIds.current.delete(id)) completed = true;
+    }
+    if (completed) setFinished(n => n + 1);
+  }, [sessions]);
+
+  // Independent list timer: slow detail calls cannot block background jobs.
+  useEffect(() => {
+    let stopped = false;
+    let busy = false;
+    let timer: number;
+    const interval = hasAnyRunning ? 5000 : 30000;
+    const schedule = (delay: number) => {
+      window.clearTimeout(timer);
+      if (!stopped && !document.hidden) timer = window.setTimeout(tick, delay);
+    };
+    const tick = async () => {
+      if (busy || stopped || document.hidden) return;
+      busy = true;
+      try { await loadSessions({ silent: true }); }
+      finally { busy = false; schedule(interval); }
+    };
+    const resume = () => schedule(120);
+    schedule(interval);
+    document.addEventListener('visibilitychange', resume);
+    return () => {
+      stopped = true;
+      window.clearTimeout(timer);
+      document.removeEventListener('visibilitychange', resume);
+    };
+  }, [hasAnyRunning, loadSessions]);
 
   // Lazy-load Overview tab ONLY when user clicks Overview
   const loadOverview = useCallback(
@@ -532,14 +614,8 @@ export function App() {
 
   // Dynamic efforts for a given model slug
   const availableModels = settings?.available_models ?? [];
-  const getEffortsForModel = useCallback(
-    (slug: string) => {
-      const entry = availableModels.find((m) => m.slug === slug);
-      if (entry?.efforts && entry.efforts.length > 0) return entry.efforts;
-      return ['low', 'medium', 'high', 'xhigh'];
-    },
-    [availableModels]
-  );
+  const getEffortsForModel = (slug: string) =>
+    effortsFor(availableModels, slug).filter(value => value !== 'auto');
 
   const detailMatchesSelected =
     Boolean(detail) &&
@@ -716,6 +792,7 @@ export function App() {
   };
 
   const handleOpenCleanup = async () => {
+    setCleanupData(null);
     setShowCleanup(true);
     setCleanupLoading(true);
     try {
@@ -733,11 +810,19 @@ export function App() {
   const handleRunCleanup = async (action: 'archive' | 'delete', sessionIds: string[]) => {
     setCleanupLoading(true);
     try {
-      const data = await mcpBridge.callTool<CleanupPayload>('review_cleanup_invalid_sessions', {
-        action,
-        session_ids: sessionIds,
-      });
-      setCleanupData(data);
+      if (!cleanupData || !sessionIds.length) return;
+      const data: CleanupPayload = { ...cleanupData, action, processed: [], errors: [], skipped: [] };
+      for (let i = 0; i < sessionIds.length; i += 25) {
+        const result = await mcpBridge.callTool<CleanupPayload>('review_cleanup_invalid_sessions', {
+          action, session_ids: sessionIds.slice(i, i + 25),
+        });
+        data.processed.push(...result.processed);
+        data.errors.push(...result.errors);
+        data.skipped.push(...result.skipped);
+        const done = new Set(data.processed);
+        const remaining = cleanupData.sessions.filter(s => !done.has(s.session_id));
+        setCleanupData({ ...data, sessions: remaining, count: remaining.length });
+      }
       const summary = `${action}: ${data.processed.length}${data.skipped.length ? `, skipped ${data.skipped.length}` : ''}${data.errors.length ? `, errors ${data.errors.length}` : ''}`;
       showToast(summary);
       void loadSessions();
@@ -841,7 +926,7 @@ export function App() {
           </nav>
 
           <div class="topbar-right">
-            <Quota initial={quota} ready={ready} running={hasAnyRunning} settings={settings} empty={t(locale, 'quotaEmpty')} />
+            <Quota initial={quota} ready={ready} running={hasAnyRunning} finished={finished} settings={settings} empty={t(locale, 'quotaEmpty')} />
             <button
               type="button"
               class="btn-primary btn-xs"
@@ -874,7 +959,7 @@ export function App() {
         </div>
       </header>
 
-      {syncError && <div class="sync-banner">{t(locale, 'syncRetry')}</div>}
+      {(listError || detailError) && <div class="sync-banner">{[listError && '列表', detailError && '详情'].filter(Boolean).join(' / ')} · {t(locale, 'syncRetry')}</div>}
 
       {/* Body */}
       {tab === 'overview' ? (
@@ -997,7 +1082,7 @@ export function App() {
                   type="button"
                   class="btn-ghost full btn-xs"
                   disabled={loadingList}
-                  onClick={() => void loadSessions({ offset: sessions.length, append: true })}
+                  onClick={() => void loadSessions({ offset: loadedCount.current, append: true })}
                 >
                   {t(locale, 'loadMore')}
                 </button>
@@ -1012,7 +1097,7 @@ export function App() {
                 type="button"
                 class="btn-icon"
                 aria-label={t(locale, 'refresh')}
-                onClick={() => void loadSessions({ offset: 0, append: false })}
+                onClick={() => void loadSessions({ silent: true })}
                 title={t(locale, 'refresh')}
               >
                 <IconRefresh class={loadingList ? 'spin' : ''} />
@@ -1181,7 +1266,7 @@ export function App() {
                               setSelectedEffort('auto');
                             }}
                           >
-                            <option value="">Model: Auto</option>
+                            <option value="">{t(locale, 'modelAuto')}</option>
                             {availableModels.map((m) => (
                               <option key={m.slug} value={m.slug}>
                                 {m.display_name || m.slug}
@@ -1194,9 +1279,9 @@ export function App() {
                             value={selectedEffort}
                             onChange={(e) => setSelectedEffort((e.target as HTMLSelectElement).value)}
                           >
-                            <option value="auto">Effort: Auto</option>
+                            <option value="auto">{t(locale, 'effortAuto')}</option>
                             {getEffortsForModel(selectedModel).map((eff) => (
-                              <option key={eff} value={eff}>{eff}</option>
+                              <option key={eff} value={eff}>{effortLabel(locale, eff)}</option>
                             ))}
                           </select>
                           <button
@@ -1230,10 +1315,16 @@ export function App() {
         <SettingsModal
           locale={locale}
           settings={settings}
+          onRefresh={async () => {
+            const updated = await mcpBridge.callTool<ReviewSettings>('review_get_settings', { refresh_models: true });
+            if (!updated.available_models?.length) throw t(locale, 'noModels');
+            setSettings(prev => prev && ({ ...prev, available_models: updated.available_models }));
+            showToast(t(locale, 'refreshModels') + ' · ' + updated.available_models.length);
+          }}
           onSave={async (patch) => {
             const updated = await mcpBridge.callTool<ReviewSettings>('review_update_settings', patch);
             setSettings(updated);
-            showToast('Saved');
+            showToast(t(locale, 'saved'));
           }}
           onPruneWorktrees={async () => {
             const res = await mcpBridge.callTool<{
@@ -1362,7 +1453,7 @@ export function App() {
                     setNewEffort('auto');
                   }}
                 >
-                  <option value="">Model: Auto</option>
+                  <option value="">{t(locale, 'modelAuto')}</option>
                   {availableModels.map((m) => (
                     <option key={m.slug} value={m.slug}>{m.display_name || m.slug}</option>
                   ))}
@@ -1373,9 +1464,9 @@ export function App() {
                   value={newEffort}
                   onChange={(e) => setNewEffort((e.target as HTMLSelectElement).value)}
                 >
-                  <option value="auto">Effort: Auto</option>
+                  <option value="auto">{t(locale, 'effortAuto')}</option>
                   {getEffortsForModel(newModel).map((eff) => (
-                    <option key={eff} value={eff}>{eff}</option>
+                    <option key={eff} value={eff}>{effortLabel(locale, eff)}</option>
                   ))}
                 </select>
                 <button

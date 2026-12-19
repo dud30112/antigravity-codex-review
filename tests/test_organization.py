@@ -109,3 +109,17 @@ def test_same_clock_tick_still_reports_new_round(organizer, monkeypatch):
             detail, revision = store.get_session_detail("a")
     delta, new = store.poll_session_delta("a", detail.cursor, after_meta_ts=revision)
     assert revision != new and delta.changed and delta.summary.status == "running"
+
+
+def test_same_clock_tick_reports_thread_binding(organizer, monkeypatch):
+    import os
+    from server.session_store import SessionStore
+
+    monkeypatch.setattr("server.delegation_store.utc_now_iso", lambda: "2026-01-01T01:00:00+00:00")
+    store = SessionStore(sessions_dir=organizer.home / "sessions", delegation_store=organizer.store)
+    organizer.store.start_round(run_id="run-pending", workspace_dir=str(organizer.home),
+                                prompt="test", isolation_mode="read-only", source_model="Codex Review", pid=os.getpid())
+    detail, revision = store.get_session_detail("run-pending")
+    organizer.store.bind_session_id("run-pending", "canonical")
+    delta, current = store.poll_session_delta("run-pending", detail.cursor, after_meta_ts=revision)
+    assert revision != current and delta.changed and delta.reset and delta.session_id == "canonical"

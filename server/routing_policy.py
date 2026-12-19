@@ -54,6 +54,13 @@ class ReviewSettings:
     desktop_sync_enabled: bool = True
     sync_codex_desktop_sqlite: bool = True
 
+    escalation_effort: ReasoningEffortSetting | None = None
+
+    def effort_for_model(self, model: str | None) -> str:
+        if model == self.escalation_model and model != self.default_model:
+            return self.escalation_effort or self.reasoning_effort
+        return self.reasoning_effort
+
     def to_dict(self) -> dict[str, object]:
         return asdict(self)
 
@@ -168,6 +175,7 @@ def _parse_settings(
             raw.get("reasoning_effort"),
             extra_efforts=extra_efforts,
         ) or DEFAULT_REASONING_EFFORT,
+        escalation_effort=_normalize_reasoning_effort(raw.get("escalation_effort"), extra_efforts=extra_efforts),
         quota_warn_5h=_normalize_quota_threshold(raw.get("quota_warn_5h", 20)),
         quota_warn_7d=_normalize_quota_threshold(raw.get("quota_warn_7d", 15)),
         weekly_guardrail=raw.get("weekly_guardrail") is True,
@@ -200,6 +208,7 @@ def save_settings(
     escalation_model: str | None | _Unset = _UNSET,
     quota_guardrail_enabled: bool | None = None,
     quota_guardrail_threshold_pct: int | None = None,
+    escalation_effort: str | None | _Unset = _UNSET,
     reasoning_effort: str | None | _Unset = _UNSET,
     quota_warn_5h: int | None = None,
     quota_warn_7d: int | None = None,
@@ -224,6 +233,11 @@ def save_settings(
         raw["default_model"] = default_model
     if escalation_model is not _UNSET:
         raw["escalation_model"] = escalation_model
+    if escalation_effort is not _UNSET:
+        value = _normalize_reasoning_effort(escalation_effort, extra_efforts=extra_efforts)
+        if value is None and escalation_effort is not None:
+            raise ValueError(f"Invalid escalation_effort {escalation_effort!r}")
+        raw["escalation_effort"] = value
     if reasoning_effort is not _UNSET:
         effort = (
             DEFAULT_REASONING_EFFORT
@@ -306,6 +320,7 @@ def resolve_route(
     quota_remaining_5h: float | None = None,
     quota_guardrail_enabled: bool = True,
     quota_guardrail_threshold_pct: int = DEFAULT_QUOTA_GUARDRAIL_THRESHOLD_PCT,
+    escalation_effort: str | None = None,
     reasoning_effort_override: str | None = None,
     extra_efforts: Iterable[str] | None = None,
 ) -> RouteDecision:
@@ -321,6 +336,13 @@ def resolve_route(
             )
         if normalized != DEFAULT_REASONING_EFFORT:
             explicit_effort = normalized
+    upgrade = explicit_effort
+    if escalation_effort is not None:
+        upgrade = _normalize_reasoning_effort(escalation_effort, extra_efforts=extra_efforts)
+        if upgrade is None:
+            raise ValueError(f"Invalid escalation_effort {escalation_effort!r}")
+        if upgrade == DEFAULT_REASONING_EFFORT:
+            upgrade = None
     eff_default = _normalize_model(default_model, MODEL_SOL)
     eff_escalation = _normalize_model(escalation_model, MODEL_ASTRA)
     is_read_only = isolation_mode == "read-only"
@@ -372,7 +394,8 @@ def resolve_route(
                 guardrail_note=note,
             )
         return RouteDecision(
-            routing_mode, task_tier, eff_escalation, effort, False,
+            routing_mode, task_tier, eff_escalation,
+            upgrade or ("high" if task_tier == "standard" else "xhigh"), False,
             reason="Max uses the escalation model for standard and complex tasks.",
         )
 
@@ -393,7 +416,7 @@ def resolve_route(
     return RouteDecision(
         routing_mode, task_tier, eff_default, explicit_effort or "xhigh", True,
         recommended_model=eff_escalation,
-        recommended_effort=explicit_effort or ("high" if is_read_only else "xhigh"),
+        recommended_effort=upgrade or ("high" if is_read_only else "xhigh"),
         fallback_model=eff_default,
         fallback_effort=explicit_effort or "xhigh",
         reason="Balanced asks before using the escalation model for complex tasks.",

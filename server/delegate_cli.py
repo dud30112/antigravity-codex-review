@@ -422,6 +422,7 @@ def _resolve_settings_route(
         quota_guardrail_enabled=settings.quota_guardrail_enabled,
         quota_guardrail_threshold_pct=settings.quota_guardrail_threshold_pct,
         reasoning_effort_override=reasoning_effort_override or settings.reasoning_effort,
+        escalation_effort=reasoning_effort_override or settings.escalation_effort,
         extra_efforts=extra_efforts,
     )
 
@@ -623,7 +624,17 @@ def _execute_delegation(
             weekly=_remaining_5h(quota, 10080),
         )
     model = cli_model or route.model
-    reasoning_effort, effort_warning = _reconcile_effort_for_model(model, route.reasoning_effort, eff_catalog)
+    effort = route.reasoning_effort
+    if cli_model and not args.reasoning_effort:
+        saved = settings.effort_for_model(cli_model)
+        if saved != "auto":
+            effort = saved
+        elif model != route.model:
+            effort = _resolve_settings_route(
+                settings, route.routing_mode, route.task_tier, isolation_mode,
+                reasoning_effort_override="auto", extra_efforts=eff_catalog_efforts,
+            ).reasoning_effort
+    reasoning_effort, effort_warning = _reconcile_effort_for_model(model, effort, eff_catalog)
 
     run_id = reserved_round.run_id if reserved_round else f"run-{uuid.uuid4().hex[:10]}"
     worktree_path: Path | None = None

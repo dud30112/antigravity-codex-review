@@ -211,11 +211,12 @@ def create_server(
     )
     mcp = MCPServer(
         name="Codex Review",
-        version="0.3.0",
+        version="0.3.3",
     )
     quota_cache: dict[str, Any] = {"ts": 0.0, "data": None}
     quota_refresh_lock = threading.Lock()
     quota_pending: Future[dict[str, Any]] | None = None
+    quota_force_requested = False
     quota_connection = QuotaConnection() if warmup else None
     if quota_connection:
         atexit.register(quota_connection.close)
@@ -225,26 +226,38 @@ def create_server(
 
     def _refresh_quota(*, force: bool = False) -> Future[dict[str, Any]]:
         # Bootstrap, warmup and overlapping panels share the same live query.
-        nonlocal quota_pending
+        nonlocal quota_pending, quota_force_requested
         with quota_refresh_lock:
             if quota_pending is not None and not quota_pending.done():
+                quota_force_requested |= force
                 return quota_pending
             pending: Future[dict[str, Any]] = Future()
-            if not force and quota_cache["data"] is not None and (
+            if quota_connection is None and not force and quota_cache["data"] is not None and (
                 time.monotonic() - quota_cache["ts"] < QUOTA_MAX_AGE_SECONDS
             ):
                 pending.set_result(quota_cache["data"])
                 return pending
             quota_pending = pending
+            quota_force_requested = force
 
         def refresh() -> None:
+            nonlocal quota_pending
             try:
-                data = query_codex_quota(
-                    codex_home=store.sessions_dir.parent, data_dir=resolved_data_dir, use_cache=False,
-                    **({"connection": quota_connection} if quota_connection else {}),
-                )
-                with quota_refresh_lock:
-                    quota_cache.update(ts=time.monotonic(), data=data)
+                allow_cache = quota_connection is not None and not force
+                while True:
+                    data = query_codex_quota(
+                        codex_home=store.sessions_dir.parent, data_dir=resolved_data_dir, use_cache=allow_cache,
+                        **({"connection": quota_connection, "max_age_seconds": 10} if quota_connection else {}),
+                    )
+                    with quota_refresh_lock:
+                        # A manual click can arrive during an automatic account/cache lookup.
+                        # Share one live follow-up among all callers in that case.
+                        if allow_cache and quota_force_requested and data.get("codex", {}).get("source") == "recent_cache":
+                            allow_cache = False
+                            continue
+                        quota_cache.update(ts=time.monotonic(), data=data)
+                        quota_pending = None
+                        break
                 pending.set_result(data)
             except Exception as exc:
                 pending.set_exception(exc)
@@ -291,11 +304,11 @@ def create_server(
             list_cache_gen += 1
             list_cache.clear()
 
-    def _get_cached_catalog() -> tuple[list[dict[str, Any]], list[str]]:
+    def _get_cached_catalog(force: bool = False) -> tuple[list[dict[str, Any]], list[str]]:
         codex_home = store.sessions_dir.parent
         models_file = codex_home / "models_cache.json"
         mtime = _safe_mtime_ns(models_file)
-        if catalog_cache["catalog"] is not None and catalog_cache["mtime_ns"] == mtime:
+        if not force and catalog_cache["catalog"] is not None and catalog_cache["mtime_ns"] == mtime:
             return catalog_cache["catalog"], catalog_cache["efforts"]
         items = read_codex_model_catalog(codex_home)
         efforts: list[str] = []
@@ -376,7 +389,8 @@ def create_server(
                 ):
                     resolved_session_id = delegation.session_id or delegation.record_id
                     break
-        initial_list = _session_list_payload(query or "", DEFAULT_PAGE_SIZE, offset=0, archived=False)
+        initial_list = _session_list_payload(query or "", DEFAULT_PAGE_SIZE, offset=0, archived=False,
+                                              project_dir=workspace_dir or "")
         if resolved_session_id is None and focus_running:
             running = [s for s in initial_list["sessions"] if s.get("status") == "running"]
             if norm_target is not None:
@@ -386,8 +400,7 @@ def create_server(
                     if s.get("project_dir")
                     and os.path.normcase(os.path.normpath(s["project_dir"])) == norm_target
                 ]
-                if matched:
-                    running = matched
+                running = matched
             if running:
                 running.sort(key=lambda s: (0 if s.get("is_delegated") else 1))
                 resolved_session_id = running[0]["session_id"]
@@ -422,12 +435,14 @@ def create_server(
         archived: bool = False,
         project_dir: str = "",
         status: str = "",
+        pinned_ids: list[str] | None = None,
     ) -> dict[str, Any]:
         clamped_limit = max(1, min(limit, 200))
         clamped_offset = max(0, offset)
         norm_proj = os.path.normcase(os.path.normpath(project_dir.strip())) if project_dir.strip() else ""
         norm_status = status.strip().lower()
-        cache_key = (query, clamped_limit, clamped_offset, bool(archived), norm_proj, norm_status)
+        pins = frozenset(pinned_ids or ())
+        cache_key = (query, clamped_limit, clamped_offset, bool(archived), norm_proj, norm_status, pins)
         now = time.monotonic()
         with list_cache_lock:
             gen_before = list_cache_gen
@@ -436,13 +451,8 @@ def create_server(
                 return dict(cached[1])
 
         needs_post_filter = bool(norm_proj or norm_status)
-        fetch_count = 1000 if needs_post_filter else (clamped_offset + clamped_limit + 1)
-        all_fetched = store.list_sessions(query=query, limit=fetch_count, archived=archived)
-        if norm_proj:
-            all_fetched = [
-                s for s in all_fetched
-                if s.project_dir and os.path.normcase(os.path.normpath(s.project_dir)) == norm_proj
-            ]
+        fetch_count = None if norm_status or pins else (clamped_offset + clamped_limit + 1)
+        all_fetched = store.list_sessions(query=query, limit=fetch_count, archived=archived, project_dir=norm_proj)
         if norm_status == "local":
             all_fetched = [s for s in all_fetched if not s.is_delegated]
         elif norm_status == "delegated":
@@ -452,6 +462,8 @@ def create_server(
         elif norm_status:
             all_fetched = [s for s in all_fetched if s.status == norm_status]
 
+        # Pins are returned separately so they never shift pagination offsets.
+        pinned = [s for s in all_fetched if s.session_id in pins] if pins else []
         has_more = len(all_fetched) > clamped_offset + clamped_limit
         sessions = all_fetched[clamped_offset : clamped_offset + clamped_limit]
         projects = []
@@ -471,6 +483,7 @@ def create_server(
         )
         result = {
             "sessions": [s.model_dump(mode="json") for s in sessions],
+            **({"pinned_sessions": [s.model_dump(mode="json") for s in pinned]} if pins else {}),
             "offset": clamped_offset,
             "limit": clamped_limit,
             "has_more": has_more,
@@ -483,7 +496,7 @@ def create_server(
         finished_at = time.monotonic()
         with list_cache_lock:
             # A temporary run ID can become a canonical thread between two polls.
-            if list_cache_gen == gen_before and not any(s.status == "running" for s in sessions):
+            if list_cache_gen == gen_before and not any(s.status == "running" for s in sessions + pinned):
                 if len(list_cache) > 32:
                     list_cache.clear()
                 list_cache[cache_key] = (finished_at, result)
@@ -503,6 +516,7 @@ def create_server(
         archived: bool = False,
         project_dir: str = "",
         status: str = "",
+        pinned_ids: list[str] | None = None,
     ) -> types.CallToolResult:
         payload = {
             **_session_list_payload(
@@ -512,6 +526,7 @@ def create_server(
                 archived=bool(archived),
                 project_dir=project_dir,
                 status=status,
+                pinned_ids=pinned_ids,
             ),
             **load_settings(resolved_data_dir, extra_efforts=_catalog_efforts()).to_dict(),
         }
@@ -652,7 +667,7 @@ def create_server(
         saved_settings = load_settings(resolved_data_dir, extra_efforts=extra_efforts)
         initial_effort = explicit_effort
         if initial_effort is None:
-            saved_effort = saved_settings.reasoning_effort
+            saved_effort = saved_settings.effort_for_model((model or "").strip())
             if saved_effort != DEFAULT_REASONING_EFFORT:
                 initial_effort = saved_effort
 
@@ -985,7 +1000,9 @@ def create_server(
         meta=APP_ONLY_META,
         structured_output=False,
     )
-    def review_get_settings() -> types.CallToolResult:
+    def review_get_settings(refresh_models: bool = False) -> types.CallToolResult:
+        if refresh_models:
+            _get_cached_catalog(force=True)
         return settings_result(load_settings(resolved_data_dir, extra_efforts=_catalog_efforts()))
 
     @mcp.tool(
@@ -1003,6 +1020,7 @@ def create_server(
         ui_locale: str | None = None,
         default_model: str | None = None,
         escalation_model: str | None = None,
+        escalation_effort: str | None = None,
         quota_guardrail_enabled: bool | None = None,
         quota_guardrail_threshold_pct: int | None = None,
         reasoning_effort: str | None = None,
@@ -1018,6 +1036,7 @@ def create_server(
             "ui_locale": ui_locale,
             "default_model": default_model,
             "escalation_model": escalation_model,
+            "escalation_effort": escalation_effort,
             "quota_guardrail_enabled": quota_guardrail_enabled,
             "quota_guardrail_threshold_pct": quota_guardrail_threshold_pct,
             "reasoning_effort": reasoning_effort,
@@ -1344,7 +1363,11 @@ def create_server(
 
         codex_home = store.sessions_dir.parent
         with followup_lock:
-            candidates = store.find_invalid_sessions()
+            selected = {s.strip() for s in session_ids if s.strip()} if session_ids is not None and mode != "preview" else None
+            # Older clients without an explicit selection retain the original 200-row boundary.
+            candidates = store.find_invalid_sessions(
+                limit=200 if mode != "preview" and selected is None else None, selected=selected,
+            )
             if mode == "preview":
                 payload = {
                     "action": "preview",
@@ -1359,15 +1382,11 @@ def create_server(
                     structured_content=payload,
                 )
 
-            allowed_ids = {str(s).strip() for s in session_ids if str(s).strip()} if session_ids is not None else None
-            if allowed_ids is not None:
-                candidates = [c for c in candidates if str(c["session_id"]) in allowed_ids]
-
             rpc_targets: dict[str, str] = {}
             rec_by_sid: dict[str, Any] = {}
             has_rollout_by_sid: dict[str, bool] = {}
             eligible: list[dict[str, object]] = []
-            skipped: list[str] = []
+            skipped = sorted((selected or set()) - {str(item["session_id"]) for item in candidates})
 
             for item in candidates:
                 sid = str(item["session_id"])

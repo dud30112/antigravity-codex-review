@@ -222,3 +222,33 @@ def test_assignment_settings_and_filters(tmp_path, monkeypatch):
     tools["review_update_settings"](**patch)
     saved = tools["review_get_settings"]().structured_content
     assert {key: saved[key] for key in patch} == patch
+
+
+def test_history_search_pagination_pins_and_cleanup(tmp_path):
+    import json
+    import os
+    from server.session_store import SessionStore, MAX_PARSED_SESSIONS
+    root = tmp_path / "sessions"
+    root.mkdir()
+    data = tmp_path / "data"
+    for i in range(1010):
+        path = root / f"rollout-{i}.jsonl"
+        path.write_text(json.dumps({"type": "session_meta", "payload": {
+            "id": f"id-{i:04}", "cwd": str(tmp_path / ("old" if i == 0 else "new")),
+            "source": "vscode"}}) + "\n", encoding="utf-8")
+        os.utime(path, (1700000000+i, 1700000000+i))
+    store = SessionStore(sessions_dir=root, delegation_store=DelegationStore(data_dir=data))
+    assert [s.session_id for s in store.list_sessions(query="id-0000", limit=25)] == ["id-0000"]
+    assert len(store._states_by_path) <= MAX_PARSED_SESSIONS
+    assert len(json.loads((data / "session_summary_cache.json").read_text(encoding="utf-8"))["entries"]) == 1010
+    srv = create_server(sessions_dir=root, data_dir=data)
+    tools = {t.name: t.fn for t in srv._tool_manager.list_tools()}
+    listing = tools["review_list_sessions"]
+    first = listing(limit=25, pinned_ids=["id-0000"]).structured_content
+    assert first["pinned_sessions"][0]["session_id"] == "id-0000"
+    assert len(first["sessions"]) == 25 and first["has_more"]
+    assert listing(project_dir=str(tmp_path/"old")).structured_content["sessions"][0]["session_id"] == "id-0000"
+    pages = [listing(offset=i, limit=200).structured_content for i in range(0,1010,200)]
+    assert len({s["session_id"] for page in pages for s in page["sessions"]}) == 1010
+    assert not pages[-1]["has_more"]
+    assert store.find_invalid_sessions(selected={"id-0000"})[0]["session_id"] == "id-0000"

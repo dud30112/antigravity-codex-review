@@ -544,7 +544,10 @@ def test_ensure_project_and_bind_reports_unbound_when_rpc_and_local_bind_fail(
     )
     assert res["project_id"] == "pid-rpc-only"
     assert res["bound"] is False
-    assert len(res["warnings"]) >= 4
+    # A failed canonical write must not be followed by legacy assignment writes.
+    assert "sqlite locked" in res["warnings"]
+    assert "global sqlite locked" not in res["warnings"]
+    assert "json permission denied" not in res["warnings"]
 
 
 def test_thread_lifecycle_rpc_archive_unarchive_delete_and_batch(
@@ -668,9 +671,45 @@ def test_quota_scoped_switch_reconnects_without_sharing_data(tmp_path, monkeypat
             profile.update(userId=user, account={"planType": plan})
             data = query_codex_quota(connection=reader, data_dir=tmp_path)
             assert data["codex"]["plan_type"] == plan
+            cached = query_codex_quota(connection=reader, data_dir=tmp_path, use_cache=True, max_age_seconds=10)
+            assert cached["codex"]["source"] == "recent_cache"
+            assert cached["codex"]["sampled_at"] == data["codex"]["sampled_at"]
         assert len(starts) == 3
         caches = list((tmp_path / "quota").glob("*.json"))
         assert len(caches) == 3
         assert all("user-" not in file.read_text() for file in caches)
     finally:
         reader.close()
+
+
+def test_compatibility_binding_requires_unique_root_and_existing_thread(tmp_path, monkeypatch):
+    monkeypatch.setattr(codex_desktop, "_is_codex_desktop_running", lambda: False)
+    home = _init_fake_codex_home(tmp_path)
+    folder = tmp_path / "demo"
+    pid = ensure_codex_project_and_bind(folder, "sess-1", codex_home=home)["project_id"]
+    assert not ensure_codex_project_and_bind(folder, "missing", codex_home=home)["bound"]
+    db = sqlite3.connect(home / "state_5.sqlite")
+    try:
+        db.execute("INSERT INTO project_roots VALUES ('other',0,?)", (str(folder),))
+        db.execute("UPDATE threads SET project_id='other' WHERE id='sess-1'")
+        db.commit()
+        assert not ensure_codex_project_and_bind(folder, "sess-1", codex_home=home)["bound"]
+        assert db.execute("SELECT project_id FROM threads WHERE id='sess-1'").fetchone() == ("other",)
+        db.execute("DELETE FROM project_roots WHERE project_id='other'")
+        db.execute("CREATE TRIGGER ignore_change BEFORE UPDATE OF project_id ON threads BEGIN SELECT RAISE(IGNORE); END")
+        db.commit()
+        assert pid != "other"
+        assert not ensure_codex_project_and_bind(folder, "sess-1", codex_home=home)["bound"]
+    finally:
+        db.close()
+
+
+def test_duplicate_legacy_roots_stop_canonical_write(tmp_path, monkeypatch):
+    home = _init_fake_codex_home(tmp_path)
+    monkeypatch.setattr(codex_desktop, "_is_codex_desktop_running", lambda: False)
+    folder = tmp_path / "ambiguous"
+    projects = {k: {"rootPaths": [str(folder)]} for k in ("A", "B")}
+    (home / ".codex-global-state.json").write_text(json.dumps({"local-projects": projects}), encoding="utf-8")
+    res = ensure_codex_project_and_bind(folder, "sess-1", codex_home=home)
+    assert not res["bound"] and not res["created"]
+    assert "Multiple projects" in res["warnings"][0]

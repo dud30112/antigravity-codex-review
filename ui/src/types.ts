@@ -129,6 +129,7 @@ export interface ReviewSettings {
   ui_locale: string;
   default_model: string;
   escalation_model: string;
+  escalation_effort?: string | null;
   quota_guardrail_enabled: boolean;
   quota_guardrail_threshold_pct: number;
   reasoning_effort: string;
@@ -154,6 +155,8 @@ export interface QuotaWindow {
 }
 
 export interface CodexQuotaBlock {
+  warning?: string;
+  sampled_at?: string;
   available?: boolean;
   plan_type?: string | null;
   source?: string | null;
@@ -177,6 +180,7 @@ export interface QuotaPayload {
 }
 
 export interface BootstrapPayload {
+  pinned_sessions?: SessionSummary[];
   sessions: SessionSummary[];
   offset: number;
   limit: number;

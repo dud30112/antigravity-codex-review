@@ -140,7 +140,7 @@ def build_profile_overview(
     today_override: date | None = None,
 ) -> dict[str, Any]:
     """Assemble Profile-style KPIs, 52-week AGY-vs-Direct heatmap, insights, and recent sessions."""
-    all_summaries = store.list_sessions(limit=500)
+    all_summaries = store.list_sessions(limit=None)
     today = today_override or datetime.now().date()
     proj_filter = project_dir.strip().lower()
 

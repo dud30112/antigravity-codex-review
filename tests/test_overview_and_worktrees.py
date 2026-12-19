@@ -193,7 +193,7 @@ def test_summary_cache_uses_latest_delegation_and_exact_round_count(tmp_path: Pa
     assert (summary.title, summary.model, summary.reasoning_effort) == ("Follow up", "followup-model", "high")
 
 
-def test_summary_cache_persists_only_500_newest_entries(tmp_path: Path) -> None:
+def test_summary_index_retains_history_beyond_500(tmp_path: Path) -> None:
     delegations = DelegationStore(tmp_path / "data")
     sessions_dir = tmp_path / "sessions"
     sessions_dir.mkdir()
@@ -206,7 +206,7 @@ def test_summary_cache_persists_only_500_newest_entries(tmp_path: Path) -> None:
     store = SessionStore(sessions_dir=sessions_dir, delegation_store=delegations)
     assert len(store.list_sessions(limit=501)) == 501
     cache = json.loads((delegations.data_dir / "session_summary_cache.json").read_text(encoding="utf-8"))
-    assert {entry["session_id"] for entry in cache["entries"].values()} == {str(i) for i in range(1, 501)}
+    assert {entry["session_id"] for entry in cache["entries"].values()} == {str(i) for i in range(501)}
 
 
 def test_summary_cache_and_tailer_share_a_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

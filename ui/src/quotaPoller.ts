@@ -5,10 +5,11 @@ export class QuotaPoller {
   private visible = false;
   private lastStart = -Infinity;
   private pending = false;
+  private failures = 0;
   private rerun = false;
-  private readonly load: () => Promise<void>;
+  private readonly load: (force: boolean) => Promise<boolean | void>;
 
-  constructor(load: () => Promise<void>) {
+  constructor(load: (force: boolean) => Promise<boolean | void>) {
     this.load = load;
   }
 
@@ -29,29 +30,37 @@ export class QuotaPoller {
     this.running = running;
     if (finished && this.visible) {
       if (this.pending) this.rerun = true;
-      else void this.refresh();
+      else void this.refresh(true);
     } else if (changed) this.schedule();
   }
 
   private schedule(): void {
     clearTimeout(this.timer);
     if (!this.visible || this.pending) return;
-    const due = this.lastStart + (this.running ? 15_000 : 60_000);
+    const due = this.failures
+      ? Date.now() + [5000, 15000, 30000, 60000][Math.min(this.failures - 1, 3)]
+      : this.lastStart + (this.running ? 15_000 : 60_000);
     this.timer = setTimeout(() => void this.refresh(), Math.max(0, due - Date.now()));
   }
 
-  async refresh(): Promise<void> {
-    if (!this.visible || this.pending) return;
+  async refresh(force = false): Promise<void> {
+    if (!this.visible) return;
+    if (this.pending) {
+      if (force) this.rerun = true;
+      return;
+    }
     clearTimeout(this.timer);
     this.pending = true;
     this.lastStart = Date.now();
     try {
-      await this.load();
+      this.failures = (await this.load(force)) === false ? this.failures + 1 : 0;
+    } catch {
+      this.failures++;
     } finally {
       this.pending = false;
       if (this.rerun) {
         this.rerun = false;
-        void this.refresh();
+        void this.refresh(true);
       } else this.schedule();
     }
   }

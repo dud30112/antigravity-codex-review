@@ -1,8 +1,18 @@
-# Codex Review 0.3.0
+# Codex Review 0.3.3
 
 [简体中文使用与维护说明](./README.zh-CN.md)
 
 Review code, math and documents in Antigravity, delegate implementation tasks and manage local Codex sessions from the same Preact panel.
+
+## Changes in 0.3.3
+
+Search the full local model list or enter a custom ID. Set reasoning effort separately for default and escalation models. Refresh rereads the local Codex models_cache.json file without discarding unsaved edits.
+
+## Changes in 0.3.2
+
+- Opening a workspace scopes the list to that folder. Compatibility binding checks for duplicate roots, missing threads and unsuccessful writes.
+- List polling runs independently of details every 5 seconds during activity or 30 seconds when idle. Completion and manual refresh request live quota. Automatic reads reuse verified account, plan and workspace samples for 10 seconds. Failed reads show the sample time when available and retry after 5, 15, 30 and 60 seconds.
+- Search covers summary fields across the entire history. The initial scan depends on rollout sizes. Pins load independently of pagination. Refresh keeps loaded pages. Cleanup previews all candidates and processes selected items in batches of up to 25.
 
 ## Workflow
 

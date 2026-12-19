@@ -193,7 +193,7 @@ class _AppServerSession:
                     "id": 1,
                     "method": "initialize",
                     "params": {
-                        "clientInfo": {"name": "codex-review", "version": "0.3.0"},
+                        "clientInfo": {"name": "codex-review", "version": "0.3.3"},
                         "capabilities": {"experimentalApi": True},
                     },
                 }
@@ -484,6 +484,11 @@ class QuotaConnection:
         with self._lock:
             self._close_locked()
 
+    def _schedule_expiry(self) -> None:
+        self._timer = threading.Timer(45, self._expire)
+        self._timer.daemon = True
+        self._timer.start()
+
     def _expire(self) -> None:
         with self._lock:
             if self._timer is threading.current_thread():
@@ -511,7 +516,7 @@ class QuotaConnection:
                     if self.scope and max_age:
                         cached = read_cached_codex_quota(data_dir=cache_dir, max_age_seconds=max_age, scope=self.scope)
                         if cached:
-                            self._close_locked()
+                            self._schedule_expiry()
                             return {"cached": cached[0]}
                 result = self._session.call("account/rateLimits/read", {})
                 if self.scope and (result.get("rateLimits") or {}).get("planType") != (
@@ -520,9 +525,7 @@ class QuotaConnection:
                     self.scope = None
                     self._close_locked()
                     return result
-                self._timer = threading.Timer(45, self._expire)
-                self._timer.daemon = True
-                self._timer.start()
+                self._schedule_expiry()
                 return result
             except Exception:
                 self._close_locked()
@@ -540,7 +543,7 @@ def query_codex_quota(
 ) -> dict[str, Any]:
     """Query live Codex rate limits with an optional disk cache and rollout fallback."""
     reader = None
-    if use_cache and data_dir is not None:
+    if connection is None and use_cache and data_dir is not None:
         cached = read_cached_codex_quota(data_dir=data_dir, max_age_seconds=max_age_seconds)
         if cached is not None and (codex_home is not None or not cached[0]["codex"].get("source")):
             return cached[0]
@@ -557,7 +560,10 @@ def query_codex_quota(
             try:
                 raw = reader.read(binary, rpc_home, cache_dir=data_dir, max_age=max_age_seconds if use_cache else 0)
                 if "cached" in raw:
-                    return raw["cached"]
+                    cached_data = raw["cached"]
+                    if connection:
+                        cached_data["codex"]["source"] = "recent_cache"
+                    return cached_data
             finally:
                 if not connection:
                     reader.close()
@@ -770,30 +776,32 @@ def _ensure_sqlite_project(
         return None, False, None
 
     norm_key = _path_key(norm_path)
+    conn = None
     try:
         conn = sqlite3.connect(str(db_path), timeout=3.0)
         cur = conn.cursor()
         proj_cols = {r[1] for r in cur.execute('PRAGMA table_info("projects")')}
         root_cols = {r[1] for r in cur.execute('PRAGMA table_info("project_roots")')}
         if not {"id", "name", "position", "created_at_ms", "updated_at_ms"}.issubset(proj_cols):
-            conn.close()
             return None, False, "state_5.sqlite projects schema mismatch; skipped SQLite sync."
         if not {"project_id", "position", "path"}.issubset(root_cols):
-            conn.close()
             return None, False, "state_5.sqlite project_roots schema mismatch; skipped SQLite sync."
 
-        rows = cur.execute("SELECT project_id, path FROM project_roots").fetchall()
-        matched_pid: str | None = None
-        for pid, rpath in rows:
-            if isinstance(rpath, str) and _path_key(rpath) == norm_key:
-                matched_pid = str(pid)
-                break
+        conn.execute("BEGIN IMMEDIATE")
+        matches = {str(pid) for pid, path in cur.execute("SELECT project_id, path FROM project_roots")
+                   if isinstance(path, str) and _path_key(path) == norm_key}
+        if len(matches) > 1 or (matches and preferred_id and preferred_id not in matches):
+            return None, False, "Multiple projects or conflicting project IDs. Select a project manually."
+        matched_pid = next(iter(matches), None)
+        if session_id and not source_only:
+            row = cur.execute("SELECT project_id FROM threads WHERE id=?", (session_id,)).fetchone()
+            if row is None:
+                return None, False, "Thread not found. Project binding skipped."
 
         created = False
         if matched_pid is None and allow_create:
             matched_pid = preferred_id or str(uuid.uuid4())
             now_ms = int(time.time() * 1000)
-            cur.execute("BEGIN IMMEDIATE")
             # Match Codex Desktop ordering: newest project sits at position 0 (top of sidebar).
             cur.execute("UPDATE projects SET position = position + 1")
             if "metadata" in proj_cols:
@@ -819,6 +827,9 @@ def _ensure_sqlite_project(
                     "UPDATE threads SET project_id = ? WHERE id = ?",
                     (matched_pid, session_id),
                 )
+                actual = cur.execute("SELECT project_id FROM threads WHERE id=?", (session_id,)).fetchone()
+                if actual != (matched_pid,):
+                    return None, False, "Project binding could not be verified."
             # Codex Desktop's default interactive `thread/list` hides `source='exec'` threads
             # and reconciles `threads.source` from line 1 of `rollout_path`. Promote both
             # atomically once Codex CLI has closed the rollout so AGY threads appear in Codex Desktop.
@@ -836,10 +847,47 @@ def _ensure_sqlite_project(
                 )
 
         conn.commit()
-        conn.close()
         return matched_pid, created, None
     except sqlite3.Error as exc:
         return None, False, f"SQLite project sync degraded: {exc}"
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def _legacy_project_id(projects: dict, key: str) -> str | None:
+    """Return an empty sentinel for ambiguous roots, None for no match."""
+    ids = {str(entry.get("id") or pid) for pid, entry in projects.items()
+           if isinstance(entry, dict) and isinstance(entry.get("rootPaths"), list)
+           and any(isinstance(r, str) and _path_key(r) == key for r in entry["rootPaths"])}
+    return "" if len(ids) > 1 else next(iter(ids), None)
+
+
+def _check_legacy_roots(home: Path, norm_path: str) -> str | None:
+    """Check both legacy stores before changing any canonical assignment."""
+    path = home / ".codex-global-state.json"
+    db_path = home / ".codex-global-state.sqlite"
+    stores = []
+    try:
+        if path.is_file():
+            data = json.loads(path.read_text(encoding="utf-8"))
+            stores.append(data.get("local-projects", {}) if isinstance(data, dict) else None)
+        if db_path.is_file():
+            db = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=3)
+            try:
+                row = db.execute("SELECT value FROM settings WHERE scope='global' AND key='local-projects'").fetchone()
+                if row:
+                    stores.append(json.loads(row[0]))
+            finally:
+                db.close()
+        for projects in stores:
+            if not isinstance(projects, dict):
+                return "Unexpected local-projects schema. Project binding skipped."
+            if _legacy_project_id(projects, _path_key(norm_path)) == "":
+                return "Multiple projects match this folder. Select a project manually."
+    except (OSError, ValueError, TypeError, sqlite3.Error) as exc:
+        return f"Could not verify legacy project roots: {exc}"
+    return None
 
 
 def _ensure_global_state_sqlite_project(
@@ -890,14 +938,10 @@ def _ensure_global_state_sqlite_project(
             conn.close()
             return None, False, "Unexpected local-projects schema in .codex-global-state.sqlite."
 
-        matched_legacy_pid: str | None = None
-        for pid, entry in local_projects.items():
-            if not isinstance(entry, dict):
-                continue
-            roots = entry.get("rootPaths")
-            if isinstance(roots, list) and any(isinstance(r, str) and _path_key(r) == norm_key for r in roots):
-                matched_legacy_pid = str(entry.get("id") or pid)
-                break
+        matched_legacy_pid = _legacy_project_id(local_projects, norm_key)
+        if matched_legacy_pid == "":
+            conn.close()
+            return None, False, "Multiple projects match this folder. Select a project manually."
 
         changed = False
         created = False
@@ -1009,14 +1053,9 @@ def _ensure_global_state_project(
         return None, False, "Unexpected local-projects schema in .codex-global-state.json."
 
     norm_key = _path_key(norm_path)
-    matched_pid: str | None = None
-    for pid, entry in local_projects.items():
-        if not isinstance(entry, dict):
-            continue
-        roots = entry.get("rootPaths")
-        if isinstance(roots, list) and any(isinstance(r, str) and _path_key(r) == norm_key for r in roots):
-            matched_pid = str(entry.get("id") or pid)
-            break
+    matched_pid = _legacy_project_id(local_projects, norm_key)
+    if matched_pid == "":
+        return None, False, "Multiple projects match this folder. Select a project manually."
 
     changed = False
     created = False
@@ -1264,6 +1303,11 @@ def ensure_codex_project_and_bind(
             except sqlite3.Error:
                 pass
     if sync_sqlite:
+        issue = _check_legacy_roots(home, norm_path)
+        if issue:
+            warnings.append(issue)
+            sync_sqlite = False
+    if sync_sqlite:
         sq_pid, sq_created, sq_warn = _ensure_sqlite_project(
             home / "state_5.sqlite",
             norm_path,
@@ -1273,10 +1317,16 @@ def ensure_codex_project_and_bind(
             preferred_id=rpc_pid,
             promote_source=promote_source,
         )
+        if not sq_warn and not sq_pid and session_id:
+            sq_warn = "No verified local project for this thread. Project binding skipped."
         if sq_warn:
             warnings.append(sq_warn)
 
         canonical_pid = rpc_pid or sq_pid
+    else:
+        canonical_pid = rpc_pid
+
+    if sync_sqlite and not sq_warn and (sq_pid or not session_id):
 
         gs_db_pid, gs_db_created, gs_db_warn = _ensure_global_state_sqlite_project(
             home / ".codex-global-state.sqlite",
@@ -1300,16 +1350,10 @@ def ensure_codex_project_and_bind(
         )
         if gs_warn:
             warnings.append(gs_warn)
-    else:
-        canonical_pid = rpc_pid
 
     project_id = canonical_pid or gs_db_pid or gs_pid
     created = rpc_created or sq_created or gs_db_created or gs_created
-    local_bound = bool(
-        (sq_pid and not sq_warn)
-        or (gs_db_pid and not gs_db_warn)
-        or (gs_pid and not gs_warn)
-    )
+    local_bound = bool(sq_pid and not sq_warn and session_id)
 
     result: dict[str, Any] = {
         "workspace_dir": norm_path,

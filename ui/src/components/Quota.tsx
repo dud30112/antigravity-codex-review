@@ -12,22 +12,31 @@ function readWindowPct(w?: QuotaWindow | null): number | null {
   return null;
 }
 
-export function Quota({ initial, ready, running, settings, empty }: {
-  initial: QuotaPayload | null; ready: boolean; running: boolean;
+export function Quota({ initial, ready, running, finished, settings, empty }: {
+  initial: QuotaPayload | null; ready: boolean; running: boolean; finished: number;
   settings: ReviewSettings | null; empty: string;
 }) {
   const [data, setData] = useState(initial);
-  const [updated, setUpdated] = useState('');
+  const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const dialog = useRef<HTMLDialogElement>(null);
-  const wasRunning = useRef(false);
-  const poll = useMemo(() => new QuotaPoller(async () => {
+  const lastFinish = useRef(finished);
+  const firstRead = useRef(true);
+  const poll: QuotaPoller = useMemo(() => new QuotaPoller(async force => {
+    setBusy(true);
     try {
-      const value = await mcpBridge.callTool<QuotaPayload>('review_get_quota', {force_refresh:true});
+      const value = await mcpBridge.callTool<QuotaPayload>('review_get_quota', {force_refresh:force});
       setData(value);
-      setUpdated(new Date().toLocaleTimeString());
-      setError(value.codex?.error || value.error || '');
-    } catch (err) { setError(String(err)); }
+      if (firstRead.current && value.codex?.source === 'recent_cache') {
+        // Render the verified sample while the first live reading is fetched.
+        void poll.refresh(true);
+      }
+      firstRead.current = false;
+      const message = value.codex?.error || value.codex?.warning || value.error || '';
+      setError(message);
+      return !message && value.codex?.available !== false && !['rollout_cache','account_cache'].includes(value.codex?.source || '');
+    } catch (err) { setError(String(err)); return false; }
+    finally { setBusy(false); }
   }), []);
   useEffect(() => {
     if (!ready) return;
@@ -43,9 +52,9 @@ export function Quota({ initial, ready, running, settings, empty }: {
     };
   }, [ready, poll]);
   useEffect(() => {
-    poll.activity(running, wasRunning.current && !running);
-    wasRunning.current = running;
-  }, [running, poll]);
+    poll.activity(running, finished !== lastFinish.current);
+    lastFinish.current = finished;
+  }, [running, finished, poll]);
   useEffect(() => { if (ready) poll.wake(); }, [initial, ready, poll]);
   const q = data ?? initial;
   const c = q?.codex;
@@ -57,11 +66,17 @@ export function Quota({ initial, ready, running, settings, empty }: {
       const threshold = label === '7d' ? settings?.quota_warn_7d ?? 15 : settings?.quota_warn_5h ?? 20;
       return [{label, pct, low:pct <= threshold, reset:w.resets_at_local || w.reset_at || w.resets_in}];
     });
-  const stale = !!error || c?.source === 'rollout_cache';
+  const warning = error || c?.warning || c?.error;
+  const historical = c?.source === 'rollout_cache' || c?.source === 'account_cache';
+  const stale = historical || !!warning || c?.available === false;
+  const sampled = Date.parse(c?.sampled_at || q?.fetched_at || '');
+  const updated = Number.isFinite(sampled) ? new Date(sampled).toLocaleString() : '';
+  const state = stale ? (windows.length ? '过期缓存' : '刷新失败')
+    : c?.source === 'recent_cache' ? '短期缓存' : c?.source === 'app_server' ? '实时查询' : '等待查询';
   return <>
-    <button type="button" class="quota-pill tabular" title="点击刷新 · 查看额度详情"
-      onClick={() => { dialog.current?.showModal(); void poll.refresh(); }}>
-      {stale && <span class="q-low">!</span>}
+    <button type="button" class="quota-pill tabular" title={[c?.plan_type, state, updated, warning].filter(Boolean).join(" · ")}
+      onClick={() => { dialog.current?.showModal(); void poll.refresh(true); }}>
+      {stale ? <span class="q-low">{state}</span> : c?.source === 'recent_cache' && <span>缓存</span>}
       {windows.length ? windows.map(w => <span class={w.low ? 'q-low' : ''}>{w.label} <strong>{w.pct}%</strong></span>) : empty}
     </button>
     <dialog class="review-panel" ref={dialog}>
@@ -69,9 +84,9 @@ export function Quota({ initial, ready, running, settings, empty }: {
         <button class="btn-ghost" onClick={()=>dialog.current?.close()}>关闭</button></header>
       <section>
         {windows.map(w => <article>{w.label} · 剩余 {w.pct}% {w.low && ' · 额度偏低'}<br/>重置时间　{w.reset || '未知'}</article>)}
-        <p>{stale ? '历史数据或刷新失败' : updated ? '实时查询' : '正在查询'}　{updated}</p>
-        {error && <p>{error}</p>}
-        <button class="btn-ghost" onClick={()=>void poll.refresh()}>刷新额度</button>
+        <p>{state}{busy && ' · 刷新中'}{updated && ' · 采样于 ' + updated}</p>
+        {warning && <p>{warning}</p>}
+        <button class="btn-ghost" onClick={()=>void poll.refresh(true)}>刷新额度</button>
       </section>
     </dialog>
   </>;

@@ -28,7 +28,7 @@ from server.rollout_parser import STALE_RUNNING_SECONDS, RolloutParseState, _nor
 
 
 SUMMARY_CACHE_SCHEMA_VERSION = 1
-SUMMARY_CACHE_LIMIT = 500
+MAX_PARSED_SESSIONS = 64
 
 
 class _CachedRolloutSummary(BaseModel):
@@ -106,11 +106,11 @@ def _round_to_synthetic_turn(rnd: DelegationRoundRecord, round_index: int) -> Tu
 
 
 def _revision(rec: DelegationSessionRecord | None) -> str:
-    """A new round or phase can be saved in the same Windows clock tick."""
+    """A thread binding, new round or phase can be saved in the same Windows clock tick."""
     if not rec or not rec.rounds:
         return rec.updated_at if rec else ""
     latest = rec.rounds[-1]
-    return f"{rec.updated_at}:{latest.run_id}:{latest.status}:{latest.pid}:{latest.child_pid}:{rec.archived}"
+    return f"{rec.updated_at}:{rec.session_id}:{latest.run_id}:{latest.turn_id}:{latest.status}:{latest.pid}:{latest.child_pid}:{rec.archived}"
 
 
 def _activity(rec: DelegationSessionRecord, observed: str | None = None) -> str:
@@ -383,15 +383,17 @@ class SessionStore:
         if not self._summary_cache_dirty or self._summary_cache_path is None:
             return
         entries = self._load_summary_cache()
-        newest = sorted(entries, key=lambda path: entries[path].mtime_ns, reverse=True)[:SUMMARY_CACHE_LIMIT]
+        # The index covers active and archived history. Only parsed timelines are bounded.
+        for path in list(entries):
+            if not Path(path).is_file():
+                entries.pop(path)
         try:
             _atomic_write_json(self._summary_cache_path, {
                 "schema_version": SUMMARY_CACHE_SCHEMA_VERSION,
-                "entries": {path: entries[path].model_dump(mode="json") for path in newest},
+                "entries": {path: entries[path].model_dump(mode="json") for path in entries},
             })
         except OSError:
             return  # The cache is optional. Retry on the next scan.
-        self._summary_cache = {path: entries[path] for path in newest}
         self._summary_cache_dirty = False
 
     def _remember_rollout_summary(self, state: RolloutParseState, summary: SessionSummary | None = None) -> None:
@@ -488,6 +490,12 @@ class SessionStore:
         except (OSError, ValueError):
             return False
 
+    def _retain_state(self, path: Path, state: RolloutParseState) -> None:
+        self._states_by_path.pop(path, None)
+        self._states_by_path[path] = state
+        while len(self._states_by_path) > MAX_PARSED_SESSIONS:
+            self._states_by_path.pop(next(iter(self._states_by_path)))
+
     def _ensure_state(self, path: Path, *, summary_stat: os.stat_result | None = None) -> RolloutParseState:
         state = self._states_by_path.get(path)
         if state is not None and self._summary_cache_path is not None and summary_stat is not None:
@@ -500,7 +508,7 @@ class SessionStore:
         if state is None:
             state = RolloutParseState(path=path)
         state.feed_file()
-        self._states_by_path[path] = state
+        self._retain_state(path, state)
         self._remember_session_path(path, state.session_id, state.is_subagent)
         return state
 
@@ -563,16 +571,17 @@ class SessionStore:
         self,
         *,
         query: str = "",
-        limit: int = 80,
+        limit: int | None = 80,
+        project_dir: str = "",
         archived: bool = False,
         now_ts: float | None = None,
     ) -> list[SessionSummary]:
         with self._cache_lock:
-            return self._list_sessions(query=query, limit=limit, archived=archived, now_ts=now_ts)
+            return self._list_sessions(query=query, limit=limit, archived=archived, now_ts=now_ts, project_dir=project_dir)
 
     def count_archived_sessions(self) -> int:
         with self._cache_lock:
-            return len(self._list_sessions(query="", limit=500, archived=True, now_ts=None))
+            return len(self._list_sessions(query="", limit=None, archived=True, now_ts=None))
 
     def invalidate_session(self, session_id: str) -> None:
         with self._cache_lock:
@@ -604,7 +613,8 @@ class SessionStore:
         self,
         *,
         query: str,
-        limit: int,
+        limit: int | None,
+        project_dir: str = "",
         archived: bool = False,
         now_ts: float | None = None,
     ) -> list[SessionSummary]:
@@ -614,6 +624,11 @@ class SessionStore:
         delegations = self._delegations_map()
         cached_summaries = self._load_summary_cache()
         q = query.strip().lower()
+        def matches(summary: SessionSummary) -> bool:
+            if project_dir and (not summary.project_dir or os.path.normcase(os.path.normpath(summary.project_dir)) != project_dir):
+                return False
+            return self._matches_query(summary, q)
+
         summaries: list[SessionSummary] = []
         seen_session_ids: set[str] = set()
 
@@ -637,12 +652,11 @@ class SessionStore:
                 return True
             return any(sid in name for name in other_names)
 
-        scan_cap = max(limit * 3, 300) if q else max(limit * 3, 240)
-        for stat, path in files[:scan_cap]:
+        for stat, path in files:
             summary: SessionSummary | None = None
             state = self._states_by_path.get(path)
             entry = cached_summaries.get(_summary_cache_key(path)) if cached_summaries else None
-            if state is None and entry is not None and (entry.mtime_ns, entry.size) == (stat.st_mtime_ns, stat.st_size):
+            if entry is not None and (entry.mtime_ns, entry.size) == (stat.st_mtime_ns, stat.st_size):
                 self._remember_session_path(path, entry.session_id, entry.is_subagent)
                 if entry.is_subagent or entry.session_id in seen_session_ids:
                     continue
@@ -667,13 +681,13 @@ class SessionStore:
             if summary.archived != archived:
                 summary = summary.model_copy(update={"archived": archived})
             seen_session_ids.add(summary.session_id)
-            if self._matches_query(summary, q):
+            if matches(summary):
                 summaries.append(summary)
-                if not q and len(summaries) >= limit:
+                if not q and limit is not None and len(summaries) >= limit:
                     break
 
         # A recent delegation can bring an older rollout into the list.
-        cutoff = min((summary.updated_at or "" for summary in summaries), default="") if len(summaries) >= limit else ""
+        cutoff = min((summary.updated_at or "" for summary in summaries), default="") if limit is not None and len(summaries) >= limit else ""
         seen_records: set[str] = set()
         for rec in delegations.values():
             if rec.record_id in seen_records:
@@ -693,7 +707,7 @@ class SessionStore:
             summary = _synthetic_summary_from_delegation(rec)
             if summary.archived != archived:
                 summary = summary.model_copy(update={"archived": archived})
-            if (summary.updated_at or "") < cutoff or not self._matches_query(summary, q):
+            if (summary.updated_at or "") < cutoff or not matches(summary):
                 continue
             if rec.session_id:
                 path = self._path_by_session_id.get(key)
@@ -706,19 +720,21 @@ class SessionStore:
                             summary = self._build_rollout_summary(state, rec, now_ts)
                             if summary.archived != archived:
                                 summary = summary.model_copy(update={"archived": archived})
-            if self._matches_query(summary, q):
+            if matches(summary):
                 summaries.append(summary)
 
         summaries.sort(key=lambda s: s.updated_at or "", reverse=True)
         self._save_summary_cache()
         return summaries[:limit]
 
-    def find_invalid_sessions(self, *, limit: int = 200) -> list[dict[str, object]]:
+    def find_invalid_sessions(self, *, limit: int | None = None, selected: set[str] | None = None) -> list[dict[str, object]]:
         """Find idle active sessions that failed/aborted or ended empty with zero replies and zero file changes."""
         with self._cache_lock:
             active = self._list_sessions(query="", limit=limit, archived=False, now_ts=None)
             candidates: list[dict[str, object]] = []
             for summary in active:
+                if selected is not None and summary.session_id not in selected:
+                    continue
                 if summary.archived or summary.status == "running" or summary.active_run_id:
                     continue
                 if summary.changed_file_count > 0 or summary.command_count > 0:
@@ -903,7 +919,7 @@ class SessionStore:
         state = self._states_by_path.get(path)
         if state is None:
             state = RolloutParseState(path=path)
-            self._states_by_path[path] = state
+        self._retain_state(path, state)
 
         changed, was_reset, dirty_ids = state.feed_file()
         self._path_by_session_id[state.session_id] = path

@@ -1,10 +1,12 @@
-import { useEffect, useMemo, useState } from 'preact/hooks';
+import { useEffect, useState } from 'preact/hooks';
 import type { CleanupPayload, DoctorReport, ReviewSettings } from '../types';
 import { t, type Locale } from '../i18n';
 import { ConfirmModal } from './ConfirmModal';
 import { IconClose, IconRefresh, IconTrash } from './Icons';
+import { ModelPicker, effortsFor } from './ModelPicker';
 
 interface SettingsModalProps {
+  onRefresh: () => Promise<void>;
   locale: Locale;
   settings: ReviewSettings;
   onSave: (patch: Partial<ReviewSettings>) => Promise<void>;
@@ -12,7 +14,7 @@ interface SettingsModalProps {
   onClose: () => void;
 }
 
-export function SettingsModal({ locale, settings, onSave, onPruneWorktrees, onClose }: SettingsModalProps) {
+export function SettingsModal({ locale, settings, onRefresh, onSave, onPruneWorktrees, onClose }: SettingsModalProps) {
   const [routingMode, setRoutingMode] = useState(settings.routing_mode);
   const [uiLocale, setUiLocale] = useState(settings.ui_locale);
   const [defaultModel, setDefaultModel] = useState(settings.default_model);
@@ -32,15 +34,16 @@ export function SettingsModal({ locale, settings, onSave, onPruneWorktrees, onCl
 
   const models = settings.available_models ?? [];
 
-  const effortOptions = useMemo(() => {
-    const set = new Set<string>(['auto', 'low', 'medium', 'high', 'xhigh']);
-    for (const m of models) {
-      for (const e of m.efforts ?? []) {
-        if (e) set.add(e);
-      }
-    }
-    return Array.from(set);
-  }, [models]);
+  const [refreshing, setRefreshing] = useState(false);
+  const [upgrade, setUpgrade] = useState(settings.escalation_effort ?? settings.reasoning_effort);
+  const valid = (model: string, value: string) => effortsFor(models, model).includes(value) ? value : 'auto';
+  const refresh = async () => {
+    setRefreshing(true);
+    setErrorMsg(null);
+    try { await onRefresh(); }
+    catch (err) { setErrorMsg(String(err)); }
+    finally { setRefreshing(false); }
+  };
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -59,7 +62,8 @@ export function SettingsModal({ locale, settings, onSave, onPruneWorktrees, onCl
         ui_locale: uiLocale,
         default_model: defaultModel,
         escalation_model: escalationModel,
-        reasoning_effort: effort,
+        reasoning_effort: valid(defaultModel, effort),
+        escalation_effort: valid(escalationModel, upgrade),
         quota_guardrail_enabled: guardEnabled,
         quota_guardrail_threshold_pct: Number(guardPct) || 15,
         desktop_sync_enabled: desktop,
@@ -97,7 +101,7 @@ export function SettingsModal({ locale, settings, onSave, onPruneWorktrees, onCl
           <label class="field">
             <span>{t(locale, 'uiLocale')}</span>
             <select value={uiLocale} onChange={(e) => setUiLocale((e.target as HTMLSelectElement).value)}>
-              <option value="auto">Auto</option>
+              <option value="auto">{t(locale, 'auto')}</option>
               <option value="zh-CN">简体中文</option>
               <option value="zh-TW">繁體中文</option>
               <option value="en">English</option>
@@ -108,44 +112,24 @@ export function SettingsModal({ locale, settings, onSave, onPruneWorktrees, onCl
           <label class="field">
             <span>{t(locale, 'routingMode')}</span>
             <select value={routingMode} onChange={(e) => setRoutingMode((e.target as HTMLSelectElement).value)}>
-              <option value="silent_low_cost">Silent Low-Cost</option>
-              <option value="ask">Ask Before Escalating</option>
-              <option value="silent_best">Silent Best Quality</option>
+              <option value="silent_low_cost">{t(locale, 'costMode')}</option>
+              <option value="ask">{t(locale, 'askMode')}</option>
+              <option value="silent_best">{t(locale, 'bestMode')}</option>
             </select>
           </label>
 
-          <label class="field">
-            <span>{t(locale, 'defaultModel')}</span>
-            <input
-              list="codex-models"
-              value={defaultModel}
-              onInput={(e) => setDefaultModel((e.target as HTMLInputElement).value)}
-            />
-          </label>
-
-          <label class="field">
-            <span>{t(locale, 'escalationModel')}</span>
-            <input
-              list="codex-models"
-              value={escalationModel}
-              onInput={(e) => setEscalationModel((e.target as HTMLInputElement).value)}
-            />
-          </label>
-
-          <datalist id="codex-models">
-            {models.map((m) => (
-              <option key={m.slug} value={m.slug}>{m.display_name || m.slug}</option>
-            ))}
-          </datalist>
-
-          <label class="field">
-            <span>{t(locale, 'defaultEffort')}</span>
-            <select value={effort} onChange={(e) => setEffort((e.target as HTMLSelectElement).value)}>
-              {effortOptions.map((opt) => (
-                <option key={opt} value={opt}>{opt}</option>
-              ))}
-            </select>
-          </label>
+          <div class="model-tools">
+            <button type="button" class="btn-ghost" disabled={refreshing || saving} onClick={refresh}>
+              <IconRefresh class={refreshing ? 'spin' : ''} /> {t(locale, 'refreshModels')} ({models.length})
+            </button>
+            {!models.length && <span class="muted small">{t(locale, 'noModels')}</span>}
+          </div>
+          <ModelPicker locale={locale} models={models} label={t(locale, 'defaultModel')}
+            depthLabel={t(locale, 'defaultEffort')} model={defaultModel} onModel={setDefaultModel}
+            effort={valid(defaultModel, effort)} onEffort={setEffort} />
+          <ModelPicker locale={locale} models={models} label={t(locale, 'escalationModel')}
+            depthLabel={t(locale, 'upgradeDepth')} model={escalationModel} onModel={setEscalationModel}
+            effort={valid(escalationModel, upgrade)} onEffort={setUpgrade} />
 
           <label class="field-row">
             <input
@@ -201,7 +185,7 @@ export function SettingsModal({ locale, settings, onSave, onPruneWorktrees, onCl
         </div>
         <div class="modal-foot">
           <button type="button" class="btn-ghost" onClick={onClose}>{t(locale, 'cancel')}</button>
-          <button type="button" class="btn-primary" disabled={saving} onClick={handleSave}>
+          <button type="button" class="btn-primary" disabled={saving || refreshing} onClick={handleSave}>
             {t(locale, 'save')}
           </button>
         </div>
@@ -314,7 +298,9 @@ export function CleanupModal({ locale, data, loading, onAction, onClose }: Clean
     return () => window.removeEventListener('keydown', onKey);
   }, [confirmDelete, loading, onClose]);
 
-  const previewIds = (data?.sessions ?? []).map((s) => s.session_id);
+  const [selected, select] = useState<Set<string>>(new Set());
+  const ids = (data?.sessions ?? []).map(s => s.session_id);
+  const previewIds = ids.filter(id => selected.has(id));
 
   return (
     <div class="modal-backdrop" onClick={() => !loading && onClose()}>
@@ -341,11 +327,19 @@ export function CleanupModal({ locale, data, loading, onAction, onClose }: Clean
             <div class="ov-empty muted">{t(locale, 'cleanupEmpty')}</div>
           ) : (
             <div class="cleanup-list">
+              <label><input type="checkbox" disabled={loading} checked={previewIds.length === ids.length}
+                onChange={e => select(new Set(e.currentTarget.checked ? ids : []))} /> 全选 · 已选 {previewIds.length}</label>
               {data.sessions.map((s) => (
-                <div key={s.session_id} class="cleanup-item">
+                <label key={s.session_id} class="cleanup-item">
+                  <input type="checkbox" checked={selected.has(s.session_id)} disabled={loading}
+                    onChange={() => {
+                      const next = new Set(selected);
+                      if (next.has(s.session_id)) next.delete(s.session_id); else next.add(s.session_id);
+                      select(next);
+                    }} />
                   <div class="truncate">{s.title || s.session_id}</div>
                   <div class="muted small">{s.project_name || ''} · {s.reason || ''}</div>
-                </div>
+                </label>
               ))}
             </div>
           )}
@@ -355,18 +349,18 @@ export function CleanupModal({ locale, data, loading, onAction, onClose }: Clean
             <button
               type="button"
               class="btn-ghost"
-              disabled={loading}
+              disabled={loading || !previewIds.length}
               onClick={() => void onAction('archive', previewIds)}
             >
-              {t(locale, 'cleanupArchiveAll')}
+              归档所选
             </button>
             <button
               type="button"
               class="btn-danger"
-              disabled={loading}
+              disabled={loading || !previewIds.length}
               onClick={() => setConfirmDelete(true)}
             >
-              {t(locale, 'cleanupDeleteAll')}
+              删除所选
             </button>
           </div>
         )}
@@ -375,7 +369,7 @@ export function CleanupModal({ locale, data, loading, onAction, onClose }: Clean
       {confirmDelete && (
         <ConfirmModal
           locale={locale}
-          title={t(locale, 'cleanupDeleteAll')}
+          title="删除所选"
           message={t(locale, 'confirmCleanupDelete', { n: previewIds.length })}
           busy={loading}
           onCancel={() => setConfirmDelete(false)}

@@ -78,3 +78,26 @@ test("pinned sessions come first and sorting leaves input intact", () => {
   assert.equal(orderSessions(rows, new Set(["a"]), "status")[0].session_id, "a");
   assert.equal(rows[0].session_id, "a");
 });
+
+test("failed reads back off and manual refresh bypasses cache", async t => {
+  t.mock.timers.enable({apis: ["Date","setTimeout"]});
+  const calls = [];
+  const poller = new QuotaPoller(async force => { calls.push(force); return force; });
+  poller.setVisible(true);
+  await Promise.resolve();
+  for (const delay of [5000,15000,30000,60000,60000]) {
+    const count = calls.length;
+    t.mock.timers.tick(delay - 1);
+    assert.equal(calls.length, count);
+    t.mock.timers.tick(1);
+    await Promise.resolve();
+    assert.equal(calls.length, count+1);
+  }
+  assert(calls.every(x=>!x));
+  await poller.refresh(true);
+  assert.equal(calls.at(-1),true);
+  const count = calls.length;
+  t.mock.timers.tick(15000);
+  assert.equal(calls.length, count);
+  poller.setVisible(false);
+});
