@@ -62,6 +62,7 @@ export function orderSessions(items: SessionSummary[], pinned: Set<string>, orde
 }
 
 export function sessionSource(s: SessionSummary) {
+  if (s.mixed) return 'Codex + Review';
   const origin = s.originator || '';
   const label = /desktop/i.test(origin) ? 'Desktop' : /cli/i.test(origin) ? 'CLI' : origin || 'Codex';
   return s.is_delegated ? (/desktop/i.test(origin) ? 'Desktop + Review' : 'Review') : label;

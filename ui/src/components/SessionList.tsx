@@ -1,3 +1,4 @@
+import { projectKey, type projectPrefs } from '../projects';
 import { useState } from 'preact/hooks';
 import { activity, sessionSource, orderSessions, readSet, saveSet } from '../sessionView';
 import type { SessionSummary } from '../types';
@@ -5,14 +6,14 @@ import type { Locale } from '../i18n';
 
 import { fmtRelTime, fmtTokens } from '../format';
 
-export function SessionList({ sessions, pinned, order, selectedId, locale, select }: {
-  sessions: SessionSummary[]; pinned: Set<string>; order: string;
+export function SessionList({ prefs, sessions, pinned, order, selectedId, locale, select }: {
+  prefs: ReturnType<typeof projectPrefs>; sessions: SessionSummary[]; pinned: Set<string>; order: string;
   selectedId: string | null; locale: Locale; select: (id: string) => void;
 }) {
   const [folded,setFolded] = useState(()=>readSet('folded'));
   const groups = new Map<string, SessionSummary[]>();
   for (const item of orderSessions(sessions,pinned,order)) {
-    const key = order === 'project' ? item.project_dir || '未关联项目' : '';
+    const key = order === 'project' ? projectKey(item.project_dir) || (locale.startsWith('zh')?'未关联项目':'Unassigned') : '';
     if (!groups.has(key)) groups.set(key,[]);
     groups.get(key)!.push(item);
   }
@@ -24,8 +25,9 @@ export function SessionList({ sessions, pinned, order, selectedId, locale, selec
   };
   return <>{Array.from(groups, ([dir, items]) =>
     <div key={dir}>
-      {dir && <button class="project-fold truncate" title={dir} aria-expanded={!folded.has(dir)} onClick={()=>toggle(dir)}>
-        {folded.has(dir) ? '▸' : '▾'} {items[0].project_name || dir} · {items.length}
+      {dir && <button class="project-fold truncate" title={items[0].project_dir || dir} aria-expanded={!folded.has(dir)} onClick={()=>toggle(dir)}>
+        {folded.has(dir) ? '▸' : '▾'} {prefs[dir]?.alias || items[0].project_name || dir} · {items.length}
+        {items[0].project_dir && <small class="truncate project-path" dir="auto">{items[0].project_dir}</small>}
       </button>}
       {(!dir || !folded.has(dir)) && items.map(s =>
                   <button
@@ -39,7 +41,7 @@ export function SessionList({ sessions, pinned, order, selectedId, locale, selec
                       <span class="sc-title truncate">{pinned.has(s.session_id) && '★ '}{s.title}</span>
                     </div>
                     <div class="sc-row2">
-                      <span class="truncate">{activity(s)} · {s.project_name}</span>
+                      <span class="truncate">{activity(s)} · {prefs[projectKey(s.project_dir)]?.alias || s.project_name}</span>
                       <span class="tabular">{fmtRelTime(s.updated_at, locale)}</span>
                     </div>
                     <div class="sc-row3">

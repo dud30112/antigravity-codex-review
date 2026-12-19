@@ -49,7 +49,8 @@ class ReviewSettings:
     quota_guardrail_threshold_pct: int = DEFAULT_QUOTA_GUARDRAIL_THRESHOLD_PCT
     reasoning_effort: ReasoningEffortSetting = DEFAULT_REASONING_EFFORT
     quota_warn_5h: int = 20
-    quota_warn_7d: int = 15
+    quota_warn_7d: int = 20
+    quota_guard_7d: int = 15
     weekly_guardrail: bool = False
     desktop_sync_enabled: bool = True
     sync_codex_desktop_sqlite: bool = True
@@ -140,7 +141,7 @@ def _normalize_reasoning_effort(
 
 def _normalize_quota_threshold(value: object) -> int:
     if isinstance(value, int) and not isinstance(value, bool):
-        return max(5, min(value, 50))
+        return max(5, min(value, 90))
     return DEFAULT_QUOTA_GUARDRAIL_THRESHOLD_PCT
 
 
@@ -177,7 +178,8 @@ def _parse_settings(
         ) or DEFAULT_REASONING_EFFORT,
         escalation_effort=_normalize_reasoning_effort(raw.get("escalation_effort"), extra_efforts=extra_efforts),
         quota_warn_5h=_normalize_quota_threshold(raw.get("quota_warn_5h", 20)),
-        quota_warn_7d=_normalize_quota_threshold(raw.get("quota_warn_7d", 15)),
+        quota_warn_7d=_normalize_quota_threshold(raw.get("quota_warn_7d", 20)),
+        quota_guard_7d=_normalize_quota_threshold(raw.get("quota_guard_7d", raw.get("quota_warn_7d", 15))),
         weekly_guardrail=raw.get("weekly_guardrail") is True,
         desktop_sync_enabled=raw.get("desktop_sync_enabled") is not False,
         sync_codex_desktop_sqlite=sync_sqlite if isinstance(sync_sqlite, bool) else True,
@@ -212,6 +214,7 @@ def save_settings(
     reasoning_effort: str | None | _Unset = _UNSET,
     quota_warn_5h: int | None = None,
     quota_warn_7d: int | None = None,
+    quota_guard_7d: int | None = None,
     weekly_guardrail: bool | None = None,
     desktop_sync_enabled: bool | None = None,
     sync_codex_desktop_sqlite: bool | None = None,
@@ -259,10 +262,12 @@ def save_settings(
         if not isinstance(quota_guardrail_threshold_pct, int) or isinstance(quota_guardrail_threshold_pct, bool):
             raise ValueError("quota_guardrail_threshold_pct must be an integer.")
         raw["quota_guardrail_threshold_pct"] = quota_guardrail_threshold_pct
-    for field, value in (("quota_warn_5h", quota_warn_5h), ("quota_warn_7d", quota_warn_7d)):
+    raw.setdefault("quota_guard_7d", raw.get("quota_warn_7d", 15))
+    for field, value in (("quota_warn_5h", quota_warn_5h), ("quota_warn_7d", quota_warn_7d),
+                         ("quota_guard_7d", quota_guard_7d)):
         if value is not None:
-            if type(value) is not int or not 5 <= value <= 50:
-                raise ValueError(f"{field} must be between 5 and 50.")
+            if type(value) is not int or not 5 <= value <= 90:
+                raise ValueError(f"{field} must be between 5 and 90.")
             raw[field] = value
     if weekly_guardrail is not None:
         if not isinstance(weekly_guardrail, bool):
@@ -349,11 +354,11 @@ def resolve_route(
     threshold = _normalize_quota_threshold(quota_guardrail_threshold_pct)
     low_quota = (
         f"Only {quota_remaining_5h:g}% of the 5-hour quota remains (threshold {threshold}%)."
-        if quota_guardrail_enabled and quota_remaining_5h is not None and quota_remaining_5h < threshold
+        if quota_guardrail_enabled and quota_remaining_5h is not None and quota_remaining_5h <= threshold
         else None
     )
 
-    if not low_quota and weekly_remaining is not None and weekly_remaining < weekly_threshold:
+    if not low_quota and weekly_remaining is not None and weekly_remaining <= weekly_threshold:
         low_quota = f"Only {weekly_remaining:g}% of the 7-day quota remains (threshold {weekly_threshold}%)."
 
     if routing_mode == "silent_low_cost":

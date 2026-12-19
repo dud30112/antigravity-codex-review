@@ -653,3 +653,25 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
 .read-info code { user-select: text; }
 .turns-inner > * { content-visibility: auto; contain-intrinsic-size: auto 200px; }
 .turns-inner > .earlier { content-visibility: visible; }
+
+/* Reading controls share the available width with the embedded host. */
+.project-path{display:block;font-weight:400;font-size:10.5px;color:var(--fg-2);margin-top:3px}
+.route-hint,.reading-bar{display:flex;align-items:center;gap:6px;min-width:0;flex-wrap:wrap;color:var(--fg-1);font-size:11px}
+.reading-bar{padding:5px 12px;border-bottom:1px solid var(--bd-0)}
+.reading-bar select{max-width:88px}
+.reading-bar button:last-child{margin-left:auto}
+.simple-view .fold-bar,.simple-view .fold-body,.simple-view .changed-files{display:none}
+.composer{max-height:48%;overflow:auto}
+.composer .sync-banner{display:flex;gap:4px;align-items:center;justify-content:center}
+.composer .sync-banner span{min-width:0;flex:1}
+.composer textarea{min-height:48px}
+.clear-draft{align-self:flex-end;font-size:11px;padding:2px 6px}
+.composer-opts select,.composer-opts .select-xs{max-width:min(185px,70vw)}
+.filter-pills select{width:auto;min-width:0;max-width:40%;flex:1 1 auto}
+.filter-pills label{display:flex;align-items:center}
+.proj-bar .full{flex:1;min-width:0}
+.turns-scroll{overflow-anchor:none}
+.turn-section{min-width:0;overflow-wrap:anywhere}
+.route-hint span{min-width:0}
+.turn-meta{flex-wrap:wrap}
+@media(max-width:480px){.reading-bar{padding:4px;gap:3px}.reading-bar select{max-width:52px}.composer{padding:6px 8px}}

@@ -153,7 +153,7 @@ def test_settings_upgrades_legacy_file_atomically(
     assert settings.default_model == "custom-default"
     assert settings.escalation_model == "custom-escalation"
     assert settings.quota_guardrail_enabled is False
-    assert settings.quota_guardrail_threshold_pct == 50
+    assert settings.quota_guardrail_threshold_pct == 80
     assert list(tmp_path.iterdir()) == [path]
 
     save_ui_locale("zh-Hant", tmp_path)
@@ -164,7 +164,7 @@ def test_settings_upgrades_legacy_file_atomically(
         default_model="custom-default",
         escalation_model="custom-escalation",
         quota_guardrail_enabled=False,
-        quota_guardrail_threshold_pct=50,
+        quota_guardrail_threshold_pct=80,
     )
     reset = save_settings(tmp_path, default_model=None, escalation_model=" ", quota_guardrail_threshold_pct=0)
     assert (reset.default_model, reset.escalation_model, reset.quota_guardrail_threshold_pct) == (
@@ -245,7 +245,7 @@ def test_max_guardrail_uses_configured_default_and_preserves_effort(tier: str, e
         "escalation_model": "custom-escalation",
         "quota_guardrail_threshold_pct": 20,
     }
-    low = resolve_route(**kwargs, quota_remaining_5h=19.9)
+    low = resolve_route(**kwargs, quota_remaining_5h=20)
     assert (low.model, low.reasoning_effort, low.recommended_model) == (
         "custom-default", effort, "custom-escalation",
     )
@@ -253,7 +253,7 @@ def test_max_guardrail_uses_configured_default_and_preserves_effort(tier: str, e
     assert low.to_dict()["guardrail_triggered"] is True
     assert "5-hour quota" in low.to_dict()["guardrail_note"]
 
-    for remaining in (None, 20, 40):
+    for remaining in (None, 20.1, 40):
         normal = resolve_route(**kwargs, quota_remaining_5h=remaining)
         assert normal.model == "custom-escalation"
         assert normal.guardrail_triggered is False
@@ -316,7 +316,7 @@ def test_cli_plan_quota_probe_and_override(tmp_path: Path, monkeypatch: pytest.M
     def query(*, codex_bin: str | None, data_dir: Path, use_cache: bool, max_age_seconds: float) -> dict:
         assert data_dir == tmp_path
         assert use_cache is True
-        assert max_age_seconds == 60.0
+        assert max_age_seconds == 10.0
         calls.append(codex_bin)
         return quota
 

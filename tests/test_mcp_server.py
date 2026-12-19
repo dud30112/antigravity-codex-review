@@ -43,7 +43,7 @@ def test_mcp_app_metadata_and_zero_token_visibility(tmp_path: Path, monkeypatch)
         html_path=fake_html,
         data_dir=tmp_path / "plugin-data",
     )
-    assert server.version == "0.3.4"
+    assert server.version == "0.3.5"
 
     async def _verify() -> None:
         tools = await server.list_tools()
@@ -320,7 +320,7 @@ def test_bootstrap_matches_existing_tools_and_optionally_loads_overview(tmp_path
         assert result.structured_content == {
             **{
                 key: listed[key]
-                for key in ("offset", "limit", "has_more", "sessions", "projects", "archived", "archived_count", "sessions_dir", "sessions_dir_exists")
+                for key in ("offset", "limit", "has_more", "sessions", "projects", "archived", "archived_count", "running_ids", "sessions_dir", "sessions_dir_exists")
             },
             "settings": settings,
             "quota": disk,

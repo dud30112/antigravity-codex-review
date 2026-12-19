@@ -417,7 +417,7 @@ def _resolve_settings_route(
         default_model=settings.default_model,
         escalation_model=settings.escalation_model,
         weekly_remaining=weekly if settings.weekly_guardrail else None,
-        weekly_threshold=settings.quota_warn_7d,
+        weekly_threshold=settings.quota_guard_7d,
         quota_remaining_5h=quota_remaining_5h,
         quota_guardrail_enabled=settings.quota_guardrail_enabled,
         quota_guardrail_threshold_pct=settings.quota_guardrail_threshold_pct,
@@ -425,6 +425,30 @@ def _resolve_settings_route(
         escalation_effort=reasoning_effort_override or settings.escalation_effort,
         extra_efforts=extra_efforts,
     )
+
+
+def effective_selection(settings, route, cli_model, override, isolation_mode, eff_catalog,
+                        eff_catalog_efforts, *, previous=False, quota=None):
+    if previous and cli_model and quota:
+        guard = _resolve_settings_route(settings, "silent_best", "standard", isolation_mode,
+            _remaining_5h(quota), None, weekly=_remaining_5h(quota,10080), extra_efforts=eff_catalog_efforts)
+        if guard.guardrail_triggered and cli_model != settings.default_model:
+            depth, _ = _reconcile_effort_for_model(guard.model,guard.reasoning_effort,eff_catalog)
+            return guard.model, depth, guard.guardrail_note
+    model = cli_model or route.model
+    effort = route.reasoning_effort
+    if cli_model and not override:
+        saved = settings.effort_for_model(cli_model)
+        if saved != "auto":
+            effort = saved
+        elif model != route.model:
+            effort = _resolve_settings_route(
+                settings, route.routing_mode, route.task_tier, isolation_mode,
+                reasoning_effort_override="auto", extra_efforts=eff_catalog_efforts,
+            ).reasoning_effort
+    reasoning_effort, effort_warning = _reconcile_effort_for_model(model, effort, eff_catalog)
+
+    return model, reasoning_effort, effort_warning
 
 
 def _plan_route(
@@ -445,7 +469,7 @@ def _plan_route(
         or (active_mode == "silent_best" and (settings.quota_guardrail_enabled or settings.weekly_guardrail) and tier in ("standard", "complex"))
     ):
         quota = query_codex_quota(
-            codex_bin=args.codex_bin, data_dir=store.data_dir, use_cache=True, max_age_seconds=60.0,
+            codex_bin=args.codex_bin, data_dir=store.data_dir, use_cache=True, max_age_seconds=10.0,
         )
         remaining = _remaining_5h(quota)
         if remaining is not None or settings.weekly_guardrail:
@@ -537,7 +561,7 @@ def run_delegation(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     cli_model = _normalize_cli_model(args.model)
     if args.confirm_if_needed and not args.dry_run and cli_model is None and route.requires_confirmation:
         quota = query_codex_quota(
-            codex_bin=args.codex_bin, data_dir=store.data_dir, use_cache=True, max_age_seconds=60.0,
+            codex_bin=args.codex_bin, data_dir=store.data_dir, use_cache=True, max_age_seconds=10.0,
         )
         route = _resolve_settings_route(
             settings, routing_mode, task_tier, isolation_mode, _remaining_5h(quota),
@@ -608,33 +632,25 @@ def _execute_delegation(
     eff_catalog = catalog if catalog is not None else read_codex_model_catalog()
     eff_catalog_efforts = catalog_efforts if catalog_efforts is not None else _catalog_efforts(eff_catalog)
     cli_model = _normalize_cli_model(args.model)
+    quota = {}
 
     if (
         not args.dry_run
-        and cli_model is None
-        and route.routing_mode == "silent_best"
+        and (args.previous_model or (cli_model is None and route.routing_mode == "silent_best"))
         and (settings.quota_guardrail_enabled or settings.weekly_guardrail)
     ):
         quota = query_codex_quota(
-            codex_bin=codex_bin, data_dir=store.data_dir, use_cache=True, max_age_seconds=60.0,
+            codex_bin=codex_bin, data_dir=store.data_dir, use_cache=True, max_age_seconds=10.0,
         )
         route = _resolve_settings_route(
             settings, route.routing_mode, route.task_tier, isolation_mode,
             _remaining_5h(quota), args.reasoning_effort, extra_efforts=eff_catalog_efforts,
             weekly=_remaining_5h(quota, 10080),
         )
-    model = cli_model or route.model
-    effort = route.reasoning_effort
-    if cli_model and not args.reasoning_effort:
-        saved = settings.effort_for_model(cli_model)
-        if saved != "auto":
-            effort = saved
-        elif model != route.model:
-            effort = _resolve_settings_route(
-                settings, route.routing_mode, route.task_tier, isolation_mode,
-                reasoning_effort_override="auto", extra_efforts=eff_catalog_efforts,
-            ).reasoning_effort
-    reasoning_effort, effort_warning = _reconcile_effort_for_model(model, effort, eff_catalog)
+    model, reasoning_effort, effort_warning = effective_selection(
+        settings, route, cli_model, args.reasoning_effort, isolation_mode, eff_catalog, eff_catalog_efforts,
+        previous=args.previous_model, quota=quota if args.previous_model and not args.dry_run else {},
+    )
 
     run_id = reserved_round.run_id if reserved_round else f"run-{uuid.uuid4().hex[:10]}"
     worktree_path: Path | None = None
@@ -1116,6 +1132,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--session-id", default=None, help="Existing Codex session UUID for multi-turn follow-up")
     parser.add_argument("--run-id", help="Use an already registered pending delegation round")
     parser.add_argument("--source-model", default="Gemini", help="Label of delegating model shown in Codex Review")
+    parser.add_argument("--previous-model", action="store_true", help="Apply quota policy to an inherited selection")
     parser.add_argument("--model", default=None, help="Override the model selected by the routing policy")
     extra_efforts = _catalog_efforts()
     allowed_efforts = tuple(dict.fromkeys([*VALID_EFFORTS, *extra_efforts]))
@@ -1170,7 +1187,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Persist reasoning effort (empty or auto restores policy selection)",
     )
     parser.add_argument("--set-quota-guardrail", choices=("on", "off"), help="Enable or disable the quota guardrail")
-    parser.add_argument("--set-quota-threshold", type=int, help="Set the quota guardrail threshold percent (5 to 50)")
+    parser.add_argument("--set-quota-threshold", type=int, help="Set the quota guardrail threshold percent (5 to 90)")
     parser.add_argument(
         "--set-desktop-sqlite-sync",
         choices=("on", "off"),

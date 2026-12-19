@@ -25,7 +25,8 @@ export function SettingsModal({ locale, settings, onRefresh, onSave, onPruneWork
   const [desktop, setDesktop] = useState(settings.desktop_sync_enabled ?? true);
   const [weekly, setWeekly] = useState(settings.weekly_guardrail ?? false);
   const [warn5, setWarn5] = useState(settings.quota_warn_5h ?? 20);
-  const [warn7, setWarn7] = useState(settings.quota_warn_7d ?? 15);
+  const [warn7, setWarn7] = useState(settings.quota_warn_7d ?? 20);
+  const [guard7,setGuard7] = useState(settings.quota_guard_7d ?? settings.quota_warn_7d ?? 15);
   const [syncSqlite, setSyncSqlite] = useState(settings.sync_codex_desktop_sqlite);
   const [saving, setSaving] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -57,6 +58,8 @@ export function SettingsModal({ locale, settings, onRefresh, onSave, onPruneWork
     setSaving(true);
     setErrorMsg(null);
     try {
+      if ([guardPct, guard7, warn5, warn7].some(n=>!Number.isInteger(n)||n<5||n>90))
+        throw new Error(t(locale,'invalidQuota'));
       await onSave({
         routing_mode: routingMode,
         ui_locale: uiLocale,
@@ -70,6 +73,7 @@ export function SettingsModal({ locale, settings, onRefresh, onSave, onPruneWork
         weekly_guardrail: weekly,
         quota_warn_5h: warn5,
         quota_warn_7d: warn7,
+        quota_guard_7d: guard7,
         sync_codex_desktop_sqlite: syncSqlite,
       });
       onClose();
@@ -153,19 +157,22 @@ export function SettingsModal({ locale, settings, onRefresh, onSave, onPruneWork
             </label>
           )}
 
-          <label class="field">5h 预警阈值 (%)
+          <label class="field">{t(locale,'warn5')}
             <input type="number" min={5} max={90} value={warn5} onInput={e=>setWarn5(Number(e.currentTarget.value))}/>
           </label>
-          <label class="field">7d 预警与降级阈值 (%)
+          <label class="field">{t(locale,'warn7')}
             <input type="number" min={5} max={90} value={warn7} onInput={e=>setWarn7(Number(e.currentTarget.value))}/>
           </label>
           <label class="field-row">
             <input type="checkbox" checked={weekly} onChange={e=>setWeekly(e.currentTarget.checked)}/>
-            周额度不足时允许自动降级
+            {t(locale,'weekly')}
           </label>
+          {weekly && <label class="field">{t(locale,'guard7')}
+            <input type="number" min={5} max={90} value={guard7} onInput={e=>setGuard7(Number(e.currentTarget.value))}/>
+          </label>}
           <label class="field-row">
             <input type="checkbox" checked={desktop} onChange={e=>setDesktop(e.currentTarget.checked)}/>
-            同步桌面项目和标题（不操作分组）
+            {t(locale,'syncProject')}
           </label>
           <label class="field-row">
             <input

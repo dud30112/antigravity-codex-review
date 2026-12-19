@@ -35,6 +35,8 @@ export interface TokenUsageSummary {
 
 export interface TurnDetail {
   compacted?: boolean;
+  deferred?:boolean;
+  preview_only?:boolean;
   round_index: number;
   turn_id: string;
   status: SessionStatus;
@@ -61,6 +63,7 @@ export interface TurnDetail {
 }
 
 export interface SessionSummary {
+  mixed?:boolean;
   activity?: string | null;
   task_started_at?: string | null;
   session_id: string;
@@ -142,6 +145,7 @@ export interface ReviewSettings {
   reasoning_effort: string;
   quota_warn_5h: number;
   quota_warn_7d: number;
+  quota_guard_7d?: number;
   weekly_guardrail: boolean;
   desktop_sync_enabled: boolean;
   sync_codex_desktop_sqlite: boolean;
@@ -195,6 +199,7 @@ export interface BootstrapPayload {
   projects: ProjectEntry[];
   archived: boolean;
   archived_count: number;
+  running_ids?: string[];
   sessions_dir: string;
   sessions_dir_exists: boolean;
   settings?: ReviewSettings;

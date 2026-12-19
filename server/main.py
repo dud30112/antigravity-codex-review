@@ -30,6 +30,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
 from server.organization import Organizer
+from server.reading import compact
 from server.codex_desktop import (
     prompt_title, QuotaConnection,
     archive_codex_thread,
@@ -212,7 +213,7 @@ def create_server(
     )
     mcp = MCPServer(
         name="Codex Review",
-        version="0.3.4",
+        version="0.3.5",
     )
     quota_cache: dict[str, Any] = {"ts": 0.0, "data": None}
     quota_refresh_lock = threading.Lock()
@@ -451,9 +452,8 @@ def create_server(
             if cached is not None and (now - cached[0]) < LIST_CACHE_TTL_SECONDS:
                 return dict(cached[1])
 
-        needs_post_filter = bool(norm_proj or norm_status)
         fetch_count = None if norm_status or pins else (clamped_offset + clamped_limit + 1)
-        all_fetched = store.list_sessions(query=query, limit=fetch_count, archived=archived, project_dir=norm_proj)
+        all_fetched, archived_count, running_ids = store.listing(query=query, limit=fetch_count, archived=archived, project_dir=norm_proj)
         if norm_status == "local":
             all_fetched = [s for s in all_fetched if not s.is_delegated]
         elif norm_status == "delegated":
@@ -477,11 +477,6 @@ def create_server(
                     project for project in projects
                     if q in project["project_dir"].casefold() or q in project["project_name"].casefold()
                 ]
-        archived_count = (
-            len(all_fetched)
-            if (archived and not query.strip() and not needs_post_filter and not has_more)
-            else store.count_archived_sessions()
-        )
         result = {
             "sessions": [s.model_dump(mode="json") for s in sessions],
             **({"pinned_sessions": [s.model_dump(mode="json") for s in pinned]} if pins else {}),
@@ -491,6 +486,7 @@ def create_server(
             "projects": projects,
             "archived": archived,
             "archived_count": archived_count,
+            "running_ids": running_ids,
             "sessions_dir": str(store.sessions_dir),
             "sessions_dir_exists": store.sessions_dir.exists() or len(sessions) > 0,
         }
@@ -577,11 +573,14 @@ def create_server(
         meta=APP_ONLY_META,
         structured_output=False,
     )
-    def review_get_session_detail(session_id: str, turn_limit: int = 0, before_round: int = 0) -> types.CallToolResult:
-        detail, meta_ts = store.get_session_detail(session_id)
-        if detail and turn_limit > 0:
-            end = min(len(detail.turns), before_round - 1) if before_round > 0 else len(detail.turns)
-            detail = detail.model_copy(update={"turns": detail.turns[max(0, end - turn_limit):end]})
+    def review_get_session_detail(session_id: str, turn_limit: int = 0, before_round: int = 0,
+                                  lightweight: bool = False, rebuild: bool = False) -> types.CallToolResult:
+        if rebuild:
+            _invalidate_list_cache()
+        reader = store.rebuild_page if rebuild else store.page
+        detail, meta_ts = reader(session_id, turn_limit, before_round)
+        if detail and lightweight:
+            detail = detail.model_copy(update={"turns":compact(detail.turns)})
         payload = {
             "found": detail is not None,
             "meta_ts": meta_ts,
@@ -591,6 +590,14 @@ def create_server(
             content=[types.TextContent(type="text", text="ok" if detail else "not found")],
             structured_content=payload,
         )
+
+    @mcp.tool(name="review_read_turn", title="Read one expanded turn", meta=APP_ONLY_META, structured_output=False)
+    def review_read_turn(session_id: str, number: int, turn_id: str, revision: str, offset: int = 0) -> types.CallToolResult:
+        content = store.expand(session_id, number, turn_id, revision)
+        start = max(0,offset)
+        end = start + 65536
+        return types.CallToolResult(content=[types.TextContent(type="text",text="ok")],
+            structured_content={"part":content[start:end],"next":end if end<len(content) else 0})
 
     @mcp.tool(
         name="review_poll_session_delta",
@@ -604,6 +611,7 @@ def create_server(
         after_cursor: int = 0,
         after_meta_ts: str = "",
         turn_limit: int = 0,
+        lightweight: bool = False,
     ) -> types.CallToolResult:
         delta, meta_ts = store.poll_session_delta(
             session_id,
@@ -614,6 +622,8 @@ def create_server(
             _invalidate_list_cache()
             if delta.reset and turn_limit > 0:
                 delta = delta.model_copy(update={"updated_turns": delta.updated_turns[-turn_limit:]})
+        if delta and lightweight:
+            delta.updated_turns = compact(delta.updated_turns)
         payload = {
             "found": delta is not None,
             "meta_ts": meta_ts,
@@ -647,6 +657,26 @@ def create_server(
                         efforts.append(low)
         return efforts
 
+    @mcp.tool(name="review_preview_route", title="Preview model selection", meta=APP_ONLY_META, structured_output=False)
+    def review_preview_route(mode: str = "workspace-write", model: str = "", reasoning_effort: str = "",
+                             previous_model: bool = False, task_tier: str = "standard") -> types.CallToolResult:
+        from server.delegate_cli import _resolve_settings_route, _remaining_5h, effective_selection
+        catalog, efforts = _get_cached_catalog()
+        settings = load_settings(resolved_data_dir, extra_efforts=efforts)
+        with quota_refresh_lock:
+            quota = quota_cache["data"] if time.monotonic()-quota_cache["ts"] < 60 else None
+        quota = quota or {}
+        route = _resolve_settings_route(settings,settings.routing_mode,task_tier,mode,
+            _remaining_5h(quota), reasoning_effort or None, weekly=_remaining_5h(quota,10080),extra_efforts=efforts)
+        chosen, depth, note = effective_selection(settings,route,model or None,reasoning_effort or None,
+            mode,catalog,efforts,previous=previous_model,quota=quota)
+        reason = (note or ("previous" if previous_model else "manual")) if model else (route.guardrail_note or route.reason)
+        return types.CallToolResult(content=[types.TextContent(type="text",text="ok")],structured_content={
+            "model":chosen,"effort":depth,"reason":reason,"confirm":not model and route.requires_confirmation,
+            "upgrade":route.recommended_model,"upgrade_effort":route.recommended_effort,
+            "guarded":bool((not model and route.guardrail_triggered) or (previous_model and chosen!=model)),
+        })
+
     def launch_delegation(
         *,
         workspace_dir: Path,
@@ -656,10 +686,14 @@ def create_server(
         web_search: bool,
         session_id: str | None = None,
         snapshot: str = "",
+        previous_model: bool = False,
+        task_tier: str = "standard",
         model: str | None = None,
         reasoning_effort: str | None = None,
     ) -> types.CallToolResult:
         """Reserve a round before starting its detached CLI wrapper."""
+        if task_tier not in ("light","standard","complex"):
+            return launch_error("Invalid task tier.")
         catalog = read_codex_model_catalog(store.sessions_dir.parent)
         extra_efforts = _catalog_efforts(catalog)
         normalized = (
@@ -741,6 +775,10 @@ def create_server(
                 command.append(f"--title={title}")
             else:
                 command.extend(["--title", title])
+            if task_tier != "standard":
+                command.extend(["--task-tier",task_tier])
+            if previous_model and explicit_model:
+                command.append("--previous-model")
             if web_search:
                 command.append("--web-search")
             if explicit_model is not None:
@@ -820,6 +858,7 @@ def create_server(
         prompt: str,
         title: str = "",
         mode: str = "workspace-write",
+        task_tier: str = "standard",
         web_search: bool = False,
         model: str | None = None,
         reasoning_effort: str | None = None,
@@ -839,6 +878,7 @@ def create_server(
             workspace_dir=resolved,
             prompt=prompt,
             isolation_mode=mode,
+            task_tier=task_tier,
             title=effective_title,
             web_search=web_search,
             model=model,
@@ -855,6 +895,7 @@ def create_server(
         session_id: str,
         prompt: str,
         expected_revision: str = "",
+        previous_model: bool = False,
         web_search: bool = False,
         model: str | None = None,
         reasoning_effort: str | None = None,
@@ -881,6 +922,10 @@ def create_server(
             if detail.summary.archived:
                 return launch_error("Restore this archived session before sending a follow-up.")
 
+            if detail.rollout_path and (detail.cursor != detail.file_size or not store.matches_snapshot(
+                session_id, json.dumps([detail.rollout_path, detail.file_mtime_ns, detail.file_size])
+            )):
+                return launch_error("Codex is updating this session. Refresh before sending.", busy=True)
             existing = delegation_store.get_by_session_id(session_id)
             if detail.summary.status == "running" or (
                 existing and any(round_rec.status == "running" for round_rec in existing.rounds)
@@ -909,6 +954,7 @@ def create_server(
                 prompt=prompt,
                 isolation_mode=isolation_mode,
                 title=detail.summary.title,
+                previous_model=previous_model,
                 snapshot=json.dumps([detail.rollout_path, detail.file_mtime_ns, detail.file_size])
                 if detail.rollout_path else "",
                 web_search=web_search,
@@ -1049,6 +1095,7 @@ def create_server(
         reasoning_effort: str | None = None,
         quota_warn_5h: int | None = None,
         quota_warn_7d: int | None = None,
+        quota_guard_7d: int | None = None,
         weekly_guardrail: bool | None = None,
         desktop_sync_enabled: bool | None = None,
         sync_codex_desktop_sqlite: bool | None = None,
@@ -1065,6 +1112,7 @@ def create_server(
             "reasoning_effort": reasoning_effort,
             "quota_warn_5h": quota_warn_5h,
             "quota_warn_7d": quota_warn_7d,
+            "quota_guard_7d": quota_guard_7d,
             "weekly_guardrail": weekly_guardrail,
             "desktop_sync_enabled": desktop_sync_enabled,
             "sync_codex_desktop_sqlite": sync_codex_desktop_sqlite,

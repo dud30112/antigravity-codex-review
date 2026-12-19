@@ -1,3 +1,6 @@
+import { RouteHint } from './components/RouteHint';
+import { projectKey, projectPrefs, rememberProject } from './projects';
+import { draft } from './drafts';
 import { effortLabel, effortsFor } from './components/ModelPicker';
 import { Quota } from './components/Quota';
 import { SessionList } from './components/SessionList';
@@ -23,7 +26,7 @@ import type {
 } from './types';
 import { resolveLocale, t, type Locale } from './i18n';
 import { mcpBridge } from './mcp';
-import { extractReviewFindings, renderMarkdown } from './markdown';
+import { TurnView } from './components/TurnView';
 import { OverviewTab } from './components/OverviewTab';
 import { DiffModal } from './components/DiffModal';
 import { CleanupModal, DoctorModal, SettingsModal } from './components/SettingsModal';
@@ -31,12 +34,9 @@ import { ConfirmModal } from './components/ConfirmModal';
 import {
   IconArchive,
   IconChart,
-  IconChevron,
   IconClose,
-  IconCopy,
   IconDiff,
   IconDoctor,
-  IconFile,
   IconFolder,
   IconGlobe,
   IconMenu,
@@ -47,21 +47,20 @@ import {
   IconSettings,
   IconSpark,
   IconStop,
-  IconTerminal,
   IconTrash,
 } from './components/Icons';
 
 import { fmtRelTime, fmtTokens } from './format';
 
-function ResultSummary({detail,copy}:{detail:SessionDetail;copy:(text:string)=>void}) {
+function ResultSummary({detail,copy,locale}:{locale:Locale;detail:SessionDetail;copy:(text:string)=>void}) {
   const turn = [...detail.turns].reverse().find(t => !t.compacted || t.assistant_messages.length || t.error_reason);
   if (!turn || detail.summary.status === 'running') return null;
   const result = turn.error_reason || turn.assistant_messages.filter(m=>m.phase !== 'commentary').map(m=>m.text).join('\n');
   if (!result) return null;
   return <details class="result-summary" key={detail.summary.session_id}>
-    <summary>最新结果 · {turn.changed_file_count} 个文件 · {turn.command_count} 条命令</summary>
+    <summary>{t(locale,'lastResult')} · {turn.changed_file_count} {t(locale,'filesUnit')} · {turn.command_count} {t(locale,'cmdUnit')}</summary>
     <p>{clipText(result,240)}</p>
-    <button class="btn-ghost btn-xs" onClick={()=>copy(result)}>复制完整结果</button>
+    {!turn.preview_only && <button class="btn-ghost btn-xs" onClick={()=>copy(result)}>{t(locale,'copyFull')}</button>}
   </details>;
 }
 
@@ -103,11 +102,6 @@ function dedupeSessions(list: SessionSummary[]): SessionSummary[] {
   return out;
 }
 
-function MarkdownBlock({ text }: { text: string }) {
-  const html = useMemo(() => renderMarkdown(text), [text]);
-  return <div class="md-body" dangerouslySetInnerHTML={{ __html: html }} />;
-}
-
 export function App() {
   const [tab, setTab] = useState<'review' | 'overview'>('review');
   const [drawerOpen, setDrawerOpen] = useState(false);
@@ -130,10 +124,22 @@ export function App() {
   const [detailError, setDetailError] = useState(false);
   const [finished, setFinished] = useState(0);
   const activeIds = useRef(new Set<string>());
+  const [globalRunning,setGlobalRunning]=useState(0);
+  const syncActivity=useCallback((ids?:string[])=>{
+    if (!ids) return;
+    const next=new Set(ids);
+    if ([...activeIds.current].some(id=>!next.has(id))) setFinished(n=>n+1);
+    activeIds.current=next;
+    setGlobalRunning(next.size);
+  },[]);
 
   // Filters
   const [query, setQuery] = useState('');
-  const [filterMode, setFilterMode] = useState<'all' | 'running' | 'archived' | 'delegated' | 'local' | 'failed'>('all');
+  const [filterMode, setFilterMode] = useState<'all' | 'running' | 'archived' | 'completed' | 'aborted' | 'failed'>('all');
+  const [prefs,setPrefs]=useState(projectPrefs);
+  const [source,setSource]=useState('');
+  const [bodySearch,setBodySearch]=useState(false);
+  const [aliasInput,setAliasInput]=useState<string|null>(null);
   const [projectFilter, setProjectFilter] = useState('');
   const [loadingList, setLoadingList] = useState(false);
 
@@ -148,7 +154,20 @@ export function App() {
   const [paging, setPaging] = useState(false);
   const [lastSync, setLastSync] = useState('');
   const cursorRef = useRef<number>(0);
-  const draftsRef = useRef<Record<string, string>>({});
+  const [pendingText,setPendingText]=useState('');
+  const [reviewNeeded,setReviewNeeded]=useState(false);
+  const needsSnapshot=useRef(true);
+  const loadingRef=useRef(false);
+  const requestId=useRef(0);
+  const sendingRef=useRef(false);
+  const restoreDraft=useCallback((id:string)=>{
+    setSelectedModel('@last');
+    setSelectedEffort('@last');
+    setUnread(false);
+    setPrompt(draft(id).read());
+    setPendingText(draft(id,true).read());
+    setReviewNeeded(false);
+  },[]);
   const promptRef = useRef('');
   const hostInitReceivedRef = useRef(false);
   const userSelectedRef = useRef(false);
@@ -156,8 +175,13 @@ export function App() {
   // Composer state
   const [prompt, setPrompt] = useState('');
   promptRef.current = prompt;
-  const [selectedModel, setSelectedModel] = useState('');
-  const [selectedEffort, setSelectedEffort] = useState('auto');
+  const [selectedModel, setSelectedModel] = useState('@last');
+  const [tier,setTier]=useState('standard');
+  const [simple,setSimple]=useState(false);
+  const [foldEpoch,setFoldEpoch]=useState(0);
+  const [unread,setUnread]=useState(false);
+  const positions=useRef(new Map<string,{top:number;size:number}>());
+  const [selectedEffort, setSelectedEffort] = useState('@last');
   const [webSearch, setWebSearch] = useState(false);
   const [sending, setSending] = useState(false);
 
@@ -228,9 +252,9 @@ export function App() {
       saveSet('pins', ids);
       return ids;
     });
-    if (draftsRef.current[oldId] && !draftsRef.current[newId]) {
-      draftsRef.current[newId] = draftsRef.current[oldId];
-      delete draftsRef.current[oldId];
+    for (const pending of [false,true]) {
+      const from=draft(oldId,pending), to=draft(newId,pending);
+      if (from.read() && !to.read()) { to.write(from.read()); from.write(''); }
     }
     if (selectedIdRef.current === oldId) {
       selectedIdRef.current = newId;
@@ -250,6 +274,7 @@ export function App() {
     setSessions(dedupeSessions(p.sessions ?? []));
     setProjects(p.projects ?? []);
     setHasMore(Boolean(p.has_more));
+    syncActivity(p.running_ids);
     setArchivedCount(p.archived_count ?? 0);
     if (p.settings) setSettings(p.settings);
     setQuota(p.quota ?? null);
@@ -271,7 +296,8 @@ export function App() {
       const seq = ++listSeq.current;
       if (!opts?.silent) setLoadingList(true);
       try {
-        const q = opts?.q ?? query;
+        const term=opts?.q ?? query;
+        const q=[source && 'source:'+source,bodySearch && term.trim() && 'in:body',term].filter(Boolean).join(' ');
         const arch = opts?.archived ?? filterMode === 'archived';
         const status = opts?.status ?? (filterMode === 'all' || filterMode === 'archived' ? '' : filterMode);
         const proj = opts?.projectDir ?? projectFilter;
@@ -294,6 +320,7 @@ export function App() {
         setSessions(prev => dedupeSessions([...(opts?.append ? prev : []), ...rows, ...pins]));
         if (!arch && res.projects) setProjects(res.projects);
         setHasMore(Boolean(res.has_more));
+        syncActivity(res.running_ids);
         setArchivedCount(res.archived_count ?? 0);
         setListError(false);
       } catch (err) {
@@ -304,14 +331,17 @@ export function App() {
         if (seq === listSeq.current) { listBusy.current = false; setLoadingList(false); }
       }
     },
-    [query, filterMode, projectFilter, showToast, pinned]
+    [source,bodySearch,query, filterMode, projectFilter, showToast, pinned]
   );
 
   const loadDetail = useCallback(
-    async (sid: string, silent = false) => {
+    async (sid: string, silent = false, rebuild = false) => {
+      if (selectedIdRef.current !== sid) return;
       const reqSeq = ++detailReqSeqRef.current;
+      loadingRef.current=true;
+      needsSnapshot.current=true;
       if (!silent) {
-        pageSize.current = PAGE;
+        pageSize.current = positions.current.get(sid)?.size || PAGE;
         setLoadingDetail(true);
       }
       try {
@@ -319,7 +349,7 @@ export function App() {
           found: boolean;
           meta_ts: string;
           detail: SessionDetail | null;
-        }>('review_get_session_detail', { session_id: sid, turn_limit: pageSize.current });
+        }>('review_get_session_detail', { session_id: sid, rebuild, lightweight:true, turn_limit: pageSize.current });
 
         // Guard against stale async response after user switched session (fixes C3)
         if (reqSeq !== detailReqSeqRef.current) return;
@@ -332,12 +362,15 @@ export function App() {
           if (canonical && canonical !== sid) {
             migrateSessionId(sid, canonical);
           }
+          if (silent && promptRef.current && metaTsRef.current && res.meta_ts !== metaTsRef.current) setReviewNeeded(true);
+          needsSnapshot.current=false;
+          if (!silent && res.detail.summary.project_dir) setPrefs(rememberProject(res.detail.summary.project_dir));
           setDetail(res.detail);
           setLastSync(new Date().toLocaleTimeString());
           setSessions(rows => rows.map(row => row.session_id === canonical ? res.detail!.summary : row));
-          if (!silent && res.detail.summary.round_count > PAGE) requestAnimationFrame(() => {
+          if (!silent && (positions.current.has(sid) || res.detail.summary.round_count > PAGE)) requestAnimationFrame(() => {
             const box = document.querySelector('.turns-scroll');
-            if (box && selectedIdRef.current === canonical) box.scrollTop = box.scrollHeight;
+            if (box && selectedIdRef.current === canonical) box.scrollTop = positions.current.get(sid)?.top ?? box.scrollHeight;
           });
           metaTsRef.current = res.meta_ts || '';
           cursorRef.current = res.detail.cursor || 0;
@@ -348,11 +381,28 @@ export function App() {
         if (!silent) showToast(String(err));
         setDetailError(true);
       } finally {
-        if (!silent && reqSeq === detailReqSeqRef.current) setLoadingDetail(false);
+        if (reqSeq === detailReqSeqRef.current) { loadingRef.current=false; setLoadingDetail(false); }
       }
     },
     [migrateSessionId, showToast]
   );
+
+  const expandTurn = async (turn: TurnDetail) => {
+    const id=selectedIdRef.current, revision=metaTsRef.current;
+    let text='', offset=0;
+    do {
+      const res: {part:string;next:number}=await mcpBridge.callTool('review_read_turn',{
+        session_id:id,number:turn.round_index,turn_id:turn.turn_id,revision,offset
+      });
+      if (selectedIdRef.current!==id || metaTsRef.current!==revision) throw new Error(t(locale,'newer'));
+      text+=res.part;
+      offset=res.next;
+    } while(offset);
+    const expanded:TurnDetail=JSON.parse(text);
+    setDetail(prev=>prev && prev.summary.session_id===id ?
+      {...prev,turns:prev.turns.map(item=>item===turn?expanded:item)} : prev);
+    return expanded;
+  };
 
   const loadEarlier = async () => {
     const id = selectedIdRef.current;
@@ -362,7 +412,7 @@ export function App() {
     setPaging(true);
     try {
       const res = await mcpBridge.callTool<{detail: SessionDetail | null; meta_ts: string}>(
-        'review_get_session_detail', {session_id: id, turn_limit: PAGE, before_round: before}
+        'review_get_session_detail', {session_id: id, lightweight:true, turn_limit: PAGE, before_round: before}
       );
       if (id !== selectedIdRef.current || seq !== detailReqSeqRef.current) return;
       if (!res.detail || res.meta_ts !== metaTsRef.current) {
@@ -386,13 +436,9 @@ export function App() {
   const selectSession = useCallback(
     (sid: string, fromUser = true) => {
       if (fromUser) userSelectedRef.current = true;
-      // Save current draft before switching
-      if (selectedIdRef.current) {
-        draftsRef.current[selectedIdRef.current] = prompt;
-      }
       selectedIdRef.current = sid;
       setSelectedId(sid);
-      setPrompt(draftsRef.current[sid] ?? '');
+      restoreDraft(sid);
       // Reset old detail/cursor/diff immediately so stale data can never be operated on (fixes C3)
       setDetail(null);
       setDiffData(null);
@@ -402,7 +448,7 @@ export function App() {
       setDrawerOpen(false);
       void loadDetail(sid);
     },
-    [loadDetail, prompt]
+    [loadDetail, restoreDraft]
   );
 
   // Connect to Antigravity MCP App host once (0-RTT first paint with race guard!)
@@ -426,21 +472,22 @@ export function App() {
       if (!userSelectedRef.current) {
         const targetSid =
           sc.initial_session_id || sc.initial_payload?.sessions?.[0]?.session_id || null;
-        if (sc.preferred_workspace && selectedIdRef.current !== targetSid) {
-          if (selectedIdRef.current) draftsRef.current[selectedIdRef.current] = promptRef.current;
+        if ((sc.preferred_workspace || targetSid) && selectedIdRef.current !== targetSid) {
           detailReqSeqRef.current++;
           selectedIdRef.current = null;
           setSelectedId(null);
           setDetail(null);
+          setDiffData(null);
           setDetailError(false);
           setLoadingDetail(false);
-          setPrompt(targetSid ? draftsRef.current[targetSid] || '' : '');
+          setPrompt('');
           metaTsRef.current = '';
           cursorRef.current = 0;
         }
         if (targetSid) {
           selectedIdRef.current = targetSid;
           setSelectedId(targetSid);
+          restoreDraft(targetSid);
           void loadDetail(targetSid);
         }
       }
@@ -460,6 +507,7 @@ export function App() {
               const sid = res.sessions[0].session_id;
               selectedIdRef.current = sid;
               setSelectedId(sid);
+              restoreDraft(sid);
               void loadDetail(sid);
             }
           } catch {
@@ -480,6 +528,7 @@ export function App() {
     if (ready && pinned.size) void loadSessions({ silent: true });
   }, [ready, pinned]);
 
+  useEffect(()=>setAliasInput(null),[projectFilter]);
   // Debounced server-side search & filter refresh
   const searchMounted = useRef(false);
   useEffect(() => {
@@ -498,14 +547,14 @@ export function App() {
       });
     }, 220);
     return () => window.clearTimeout(timer);
-  }, [query, filterMode, projectFilter]);
+  }, [source,bodySearch,query, filterMode, projectFilter]);
 
   // Adaptive single-flight polling (fixes M4)
   const isSelectedRunning =
     detail?.summary.status === 'running' || Boolean(detail?.summary.active_run_id);
   const hasAnyRunning = useMemo(
-    () => isSelectedRunning || sessions.some((s) => s.status === 'running' || Boolean(s.active_run_id)),
-    [isSelectedRunning, sessions]
+    () => globalRunning>0 || isSelectedRunning || sessions.some((s) => s.status === 'running' || Boolean(s.active_run_id)),
+    [globalRunning,isSelectedRunning, sessions]
   );
 
   useEffect(() => {
@@ -530,17 +579,21 @@ export function App() {
       if (!active || polling) return;
       polling = true;
       if (!document.hidden) {
+        const tickId=selectedIdRef.current, tickSeq=detailReqSeqRef.current;
         try {
           const curSid = selectedIdRef.current;
           const seq = detailReqSeqRef.current;
-          if (curSid) {
+          if (curSid && !loadingRef.current && needsSnapshot.current) {
+            await loadDetail(curSid,true);
+            if (needsSnapshot.current) throw new Error('Retry');
+          } else if (curSid && !loadingRef.current) {
             const res = await mcpBridge.callTool<{
               found: boolean;
               meta_ts: string;
               delta: SessionDelta | null;
             }>('review_poll_session_delta', {
               session_id: curSid,
-              turn_limit: pageSize.current,
+              lightweight:true, turn_limit: pageSize.current,
               after_cursor: cursorRef.current,
               after_meta_ts: metaTsRef.current,
             });
@@ -550,7 +603,7 @@ export function App() {
               timer = window.setTimeout(tick, nextInterval());
               return;
             }
-            if (!res.found) throw new Error('Session not found');
+            if (!res.found) { needsSnapshot.current=true; throw new Error('Session not found'); }
             if (selectedIdRef.current === curSid && res.found && res.delta) {
               setLastSync(new Date().toLocaleTimeString());
               const canonical = res.delta.summary?.session_id || res.delta.session_id;
@@ -558,6 +611,12 @@ export function App() {
                 migrateSessionId(curSid, canonical);
               }
               if (res.delta.changed) {
+                const box=document.querySelector('.turns-scroll');
+                if (box && res.delta.updated_turns.length) {
+                  if (box.scrollHeight-box.scrollTop-box.clientHeight>60) setUnread(true);
+                  else requestAnimationFrame(()=>{if(selectedIdRef.current===curSid) box.scrollTop=box.scrollHeight});
+                }
+                if (promptRef.current.trim() && res.delta.updated_turns.length) setReviewNeeded(true);
                 metaTsRef.current = res.meta_ts || metaTsRef.current;
                 cursorRef.current = res.delta.cursor;
                 setDetail((prev) => (prev ? mergeDelta(prev, res.delta!) : prev));
@@ -571,8 +630,9 @@ export function App() {
             }
           }
           consecutiveFailures = 0;
-          setDetailError(false);
+          if (!needsSnapshot.current) setDetailError(false);
         } catch {
+          if (!active || selectedIdRef.current!==tickId || tickSeq!==detailReqSeqRef.current) { polling=false; if(active)timer=window.setTimeout(tick,nextInterval());return; }
           consecutiveFailures++;
           if (consecutiveFailures >= 2) setDetailError(true);
         }
@@ -674,41 +734,56 @@ export function App() {
   const getEffortsForModel = (slug: string) =>
     effortsFor(availableModels, slug).filter(value => value !== 'auto');
 
+  const last=detail?.turns.at(-1);
+  const lastModel=last?.model || detail?.summary.model || '';
+  const inherits=selectedModel==='@last' && !!lastModel && availableModels.some(m=>m.slug===lastModel);
+  const sendModel=selectedModel==='@last'?(inherits?lastModel:''):selectedModel;
+  const lastDepth=last?.effort || detail?.summary.reasoning_effort || '';
+  const sendDepth=selectedEffort==='@last'?(inherits && getEffortsForModel(sendModel).includes(lastDepth)?lastDepth:'auto'):selectedEffort;
+  const modelOptions=[...availableModels];
+  for(const slug of [settings?.default_model,settings?.escalation_model]) {
+    if (slug && !modelOptions.some(m=>m.slug===slug)) modelOptions.push({slug,display_name:slug,efforts:[]});
+  }
   const detailMatchesSelected =
     Boolean(detail) &&
     Boolean(selectedId) &&
     (detail!.summary.session_id === selectedId || detail!.summary.active_run_id === selectedId);
 
   const handleSendFollowup = async () => {
-    if (isSelectedRunning || !detailMatchesSelected || !detail || !prompt.trim() || sending) return;
+    if (pendingText || sendingRef.current || reviewNeeded || needsSnapshot.current || isSelectedRunning || !detailMatchesSelected || !detail || !prompt.trim() || sending) return;
     const targetSid = detail.summary.session_id;
     setSending(true);
     const text = prompt.trim();
     setPrompt('');
-    draftsRef.current[targetSid] = '';
+    sendingRef.current=true;
+    const token=++requestId.current;
+    draft(targetSid,true).write(text);
+    draft(targetSid).write('');
+    setPendingText('');
     try {
       const res = await mcpBridge.callTool<{ started: boolean; error?: string }>('review_send_followup', {
         session_id: targetSid,
         expected_revision: metaTsRef.current,
         prompt: text,
         web_search: webSearch,
-        model: selectedModel || undefined,
-        reasoning_effort: selectedEffort !== 'auto' ? selectedEffort : undefined,
+        model: sendModel || undefined, previous_model:inherits,
+        reasoning_effort: sendDepth !== 'auto' ? sendDepth : undefined,
       });
-      if (!res.started) {
-        if (selectedIdRef.current === targetSid) setPrompt(text);
-        draftsRef.current[targetSid] = text;
-        if (selectedIdRef.current === targetSid) void loadDetail(targetSid, true);
-        showToast(res.error || 'Failed to send follow-up');
-      } else {
-        void loadDetail(targetSid, true);
-        void loadSessions({ silent: true });
+      if (!res.started) throw new Error(res.error || 'Failed to send follow-up');
+      if (draft(targetSid,true).read()===text) draft(targetSid,true).write('');
+      if (selectedIdRef.current===targetSid) {
+        setPendingText('');
+        void loadDetail(targetSid,true);
       }
+      void loadSessions({silent:true});
     } catch (err) {
-      if (selectedIdRef.current === targetSid) setPrompt(text);
-      draftsRef.current[targetSid] = text;
-      showToast(String(err));
+      if (selectedIdRef.current===targetSid && token===requestId.current) {
+        setPendingText(text);
+        void loadDetail(targetSid,true);
+        showToast(String(err));
+      }
     } finally {
+      sendingRef.current=false;
       setSending(false);
     }
   };
@@ -723,7 +798,7 @@ export function App() {
           workspace_dir: newWs.trim(),
           prompt: newPrompt.trim(),
           title: newTitle.trim(),
-          mode: newMode,
+          mode: newMode, task_tier:tier,
           web_search: newWebSearch,
           model: newModel || undefined,
           reasoning_effort: newEffort !== 'auto' ? newEffort : undefined,
@@ -789,6 +864,9 @@ export function App() {
         'review_delete_session',
         { session_id: sid }
       );
+      if (res.ok) {
+        draft(sid).write(''); draft(sid,true).write(''); positions.current.delete(sid);
+      }
       if (!res.ok) showToast(res.error || 'Delete failed');
       else if (res.warning) showToast(res.warning);
       await loadSessions();
@@ -946,6 +1024,8 @@ export function App() {
   const projectOptions = new Map(projects.map(p => [p.project_dir, p.project_name]));
   for (const s of sessions) if (s.project_dir) projectOptions.set(s.project_dir, s.project_name || s.project_dir);
   if (projectFilter && !projectOptions.has(projectFilter)) projectOptions.set(projectFilter, projectFilter);
+  const visibleProjects=[...projectOptions.entries()].sort(([a],[b])=>
+    (prefs[projectKey(b)]?.seen||0)-(prefs[projectKey(a)]?.seen||0));
 
   return (
     <div class="app-shell">
@@ -985,7 +1065,7 @@ export function App() {
           </nav>
 
           <div class="topbar-right">
-            <Quota initial={quota} ready={ready} running={hasAnyRunning} finished={finished} settings={settings} empty={t(locale, 'quotaEmpty')} />
+            <Quota openSettings={()=>setShowSettings(true)} count={globalRunning} initial={quota} ready={ready} running={hasAnyRunning} finished={finished} settings={settings} empty={t(locale, 'quotaEmpty')} />
             <button
               type="button"
               class="btn-primary btn-xs"
@@ -1018,7 +1098,7 @@ export function App() {
         </div>
       </header>
 
-      {(listError || detailError) && <div class="sync-banner">{[listError && '列表', detailError && '详情'].filter(Boolean).join(' / ')} · {t(locale, 'syncRetry')}</div>}
+      {(listError || detailError) && <div class="sync-banner">{[listError && t(locale,'listLabel'), detailError && t(locale,'detailLabel')].filter(Boolean).join(' / ')} · {t(locale, 'syncRetry')}</div>}
 
       {/* Body */}
       {tab === 'overview' ? (
@@ -1081,18 +1161,24 @@ export function App() {
               </div>
 
               <div class="filter-pills">
-                {(['delegated','local','failed'] as const).map((mode,i) =>
-                  <button class={filterMode === mode ? 'pill active' : 'pill'} onClick={()=>setFilterMode(mode)}>
-                    {['委派','本地','异常'][i]}
-                  </button>)}
+                <select class="select-sm" aria-label={t(locale,'origin')} value={source} onChange={e=>setSource(e.currentTarget.value)}>
+                  <option value="">{t(locale,'origin')}</option>
+                  <option value="native">Codex</option><option value="review">Review</option>
+                  <option value="mixed">{t(locale,'mixed')}</option><option value="unknown">?</option>
+                </select>
+                <select class="select-sm" aria-label={t(locale,'status')} value={filterMode} onChange={e=>setFilterMode(e.currentTarget.value as typeof filterMode)}>
+                  {(['all','running','completed','aborted','failed','archived'] as const).map((mode,i)=>
+                    <option value={mode}>{(locale.startsWith('zh')?['全部状态','运行中','已完成','已中断','异常','已归档']:['All states','Running','Done','Aborted','Failed','Archived'])[i]}</option>)}
+                </select>
+                <label class="small" title="project:… model:… after:YYYY-MM-DD before:YYYY-MM-DD file:…"><input type="checkbox" checked={bodySearch} onChange={e=>setBodySearch(e.currentTarget.checked)}/>{t(locale,'body')}</label>
               </div>
               <div class="proj-bar">
-                <select class="select-sm full" aria-label="会话排序" value={order} onChange={e=>setOrder(e.currentTarget.value)}>
-                  <option value="project">按项目</option>
-                  <option value="recent">最近更新</option>
-                  <option value="status">按状态</option>
+                <select class="select-sm full" aria-label={t(locale,'orderLabel')} value={order} onChange={e=>setOrder(e.currentTarget.value)}>
+                  <option value="project">{t(locale,'byProject')}</option>
+                  <option value="recent">{t(locale,'recentOrder')}</option>
+                  <option value="status">{t(locale,'byStatus')}</option>
                 </select>
-                <button class="btn-ghost btn-xs" onClick={()=>organize()}>会话整理</button>
+                <button class="btn-ghost btn-xs" onClick={()=>organize()}>{t(locale,'organizeLabel')}</button>
               </div>
               <div class="proj-bar">
                 <select
@@ -1102,16 +1188,17 @@ export function App() {
                   onChange={(e) => setProjectFilter((e.target as HTMLSelectElement).value)}
                 >
                   <option value="">{t(locale, 'allProjects')}</option>
-                  {Array.from(projectOptions, ([dir, name]) => (
+                  {visibleProjects.map(([dir, name]) => (
                     <option key={dir} value={dir}>
-                      {name}
+                      {prefs[projectKey(dir)]?.alias || name} · {dir}
                     </option>
                   ))}
                 </select>
+                {projectFilter && <button class="btn-ghost btn-xs" onClick={()=>setAliasInput(prefs[projectKey(projectFilter)]?.alias||'')}>{t(locale,'alias')}</button>}
                 {(preferred || detail?.summary.project_dir) && <button class="btn-ghost btn-xs"
                   title={preferred || detail?.summary.project_dir}
                   onClick={()=>setProjectFilter(projectFilter ? '' : preferred || detail?.summary.project_dir || '')}>
-                  {projectFilter ? '清除' : '当前目录'}
+                  {t(locale,projectFilter?'clearLabel':'currentFolder')}
                 </button>}
                 <button
                   type="button"
@@ -1123,6 +1210,10 @@ export function App() {
                   <IconFolder />
                 </button>
               </div>
+              {aliasInput!==null && projectFilter && <form class="proj-bar" onSubmit={e=>{
+                e.preventDefault();setPrefs(rememberProject(projectFilter,aliasInput.trim()));setAliasInput(null);
+              }}><input class="select-sm full" placeholder={projectFilter} value={aliasInput} onInput={e=>setAliasInput(e.currentTarget.value)}/>
+                <button class="btn-ghost">{t(locale,'save')}</button><button type="button" class="btn-ghost" onClick={()=>setAliasInput(null)}>×</button></form>}
             </div>
 
             <div class="session-list">
@@ -1132,7 +1223,7 @@ export function App() {
                   <span class="muted small">{t(locale, 'noSessionsHint')}</span>
                 </div>
               ) : (
-                <SessionList sessions={sessions} pinned={pinned} order={order} selectedId={selectedId}
+                <SessionList prefs={prefs} sessions={sessions} pinned={pinned} order={order} selectedId={selectedId}
                   locale={locale} select={id=>selectSession(id,true)} />
               )}
 
@@ -1169,7 +1260,7 @@ export function App() {
             {!selectedId || (!detail && !loadingDetail) ? (
               <div class="detail-empty">
                 <IconSpark class="empty-ico" />
-                <p>{t(locale, 'selectSessionHint')}</p>
+                {selectedId && detailError ? <button class="btn-primary" onClick={()=>loadDetail(selectedId,false,true)}>{t(locale,'rebuild')}</button> : <p>{t(locale, 'selectSessionHint')}</p>}
                 <button type="button" class="btn-primary" onClick={() => setShowNewSession(true)}>
                   <IconPlus /> {t(locale, 'newSession')}
                 </button>
@@ -1193,7 +1284,7 @@ export function App() {
                       <div class="dh-meta muted small">
                         <span>{activity(detail.summary)}</span>
                         <span>{fmtRelTime(detail.summary.updated_at,locale)}</span>
-                        {detail.summary.task_started_at && <span>开始于 {new Date(detail.summary.task_started_at).toLocaleString()}</span>}
+                        {detail.summary.task_started_at && <span>{t(locale,'startedLabel')} {new Date(detail.summary.task_started_at).toLocaleString()}</span>}
                         <span class="mono truncate">{detail.summary.project_name}</span>
                         {detail.summary.git_branch && <span class="mono">@{detail.summary.git_branch}</span>}
                         {detail.summary.model && <span class="mono">{detail.summary.model}</span>}
@@ -1210,8 +1301,8 @@ export function App() {
                         if (next.has(id)) next.delete(id); else next.add(id);
                         setPinned(next);
                         saveSet('pins',next);
-                      }}>{pinned.has(detail.summary.session_id) ? '取消置顶' : '置顶'}</button>
-                      <button class="btn-ghost btn-xs" disabled={!detailMatchesSelected} onClick={()=>organize(detail.summary.session_id)}>归属诊断</button>
+                      }}>{t(locale,pinned.has(detail.summary.session_id)?'unpinItem':'pinItem')}</button>
+                      <button class="btn-ghost btn-xs" disabled={!detailMatchesSelected} onClick={()=>organize(detail.summary.session_id)}>{t(locale,'assignment')}</button>
                       {(detail.summary.worktree_path || (detail.summary.is_delegated && detail.summary.isolation_mode === 'workspace-write')) && (
                         <button
                           type="button"
@@ -1267,17 +1358,43 @@ export function App() {
                       {' · '}{detail.candidate_count ?? 0} {locale.startsWith('zh') ? '个记录文件' : 'files'}
                       {' · '}{detailError ? t(locale,'syncRetry') : t(locale,'syncedAt') + ' ' + lastSync}</div>
                     <code>{detail.rollout_path}</code>
+                    {detail.rollout_path && <button class="btn-ghost btn-xs" onClick={()=>{
+                      const folder=detail.rollout_path!.replace(/[\\/][^\\/]+$/,'');
+                      void handleOpenFile(folder);
+                    }}>{t(locale,'folder')}</button>}
+                    <button class="btn-ghost btn-xs" onClick={()=>loadDetail(detail.summary.session_id,true,true)}>{t(locale,'rebuild')}</button>
                   </details>
-                  <ResultSummary detail={detail} copy={copyText} />
+                  <ResultSummary locale={locale} detail={detail} copy={copyText} />
                   {/* Open Reading Turns Stream */}
-                  <div class="turns-scroll" onClick={handleMarkdownClick}>
+                  <div class="reading-bar">
+                    <select class="select-xs" value="" onChange={e=>{
+                      const n=e.currentTarget.value;
+                      document.getElementById('round-'+n)?.scrollIntoView({block:'start'});
+                      e.currentTarget.value='';
+                    }}>
+                      <option value=""># {detail.summary.round_count}</option>
+                      {detail.turns.map(turn=><option value={turn.round_index}>#{turn.round_index} {clipText(turn.prompt,18)}</option>)}
+                    </select>
+                    <button class={'pill pill-xs '+(simple?'active':'')} onClick={()=>setSimple(v=>!v)}>{t(locale,'simple')}</button>
+                    <button class="pill pill-xs" onClick={()=>setFoldEpoch(v=>v+1)}>{t(locale,'foldAll')}</button>
+                    <button class={'pill pill-xs '+(unread?'active':'')} onClick={()=>{
+                      const box=document.querySelector('.turns-scroll');if(box)box.scrollTop=box.scrollHeight;setUnread(false);
+                    }}>↓ {t(locale,unread?'newMessages':'latest')}</button>
+                  </div>
+                  <div class={'turns-scroll'+(simple?' simple-view':'')} onClick={handleMarkdownClick} onScroll={e=>{
+                    const box=e.currentTarget;
+                    if(selectedIdRef.current!==detail.summary.session_id)return;
+                    positions.current.set(detail.summary.session_id,{top:box.scrollTop,size:pageSize.current});
+                    if(box.scrollHeight-box.scrollTop-box.clientHeight<40)setUnread(false);
+                  }}>
                     <div class="turns-inner">
                       {detail.turns[0]?.round_index > 1 && <button class="btn-ghost earlier" disabled={paging}
                         onClick={loadEarlier}>{t(locale, 'earlier')} · {detail.turns[0].round_index - 1}</button>}
                       {detail.turns.map((turn) => (
                         <TurnView
-                          key={turn.turn_id}
+                          key={turn.turn_id+":"+foldEpoch}
                           turn={turn}
+                          onExpand={()=>expandTurn(turn)}
                           locale={locale}
                           baseDir={
                             turn.worktree_path ||
@@ -1307,6 +1424,18 @@ export function App() {
                   {/* Sticky Follow-up Composer */}
                   {!detail.summary.archived && (
                     <div class="composer">
+                      <RouteHint locale={locale} settings={settings} model={sendModel} previous={inherits}
+                        fallback={selectedModel==='@last'&&!inherits} effort={sendDepth} mode={detail.summary.isolation_mode||'workspace-write'}/>
+                      {reviewNeeded && <div class="sync-banner">{t(locale,'newer')} <button class="btn-ghost" onClick={()=>setReviewNeeded(false)}>{t(locale,'reviewed')}</button></div>}
+                      {pendingText && !sending && <div class="sync-banner">
+                        <span class="truncate">{pendingText.slice(0,80)}</span>
+                        <button class="btn-ghost" onClick={()=>{
+                          const next=[prompt,pendingText].filter(Boolean).join('\n\n');
+                          draft(selectedId!).write(next); setPrompt(next);
+                          draft(selectedId!,true).write(''); setPendingText('');
+                        }}>{t(locale,'recover')}</button>
+                        <button class="btn-ghost" onClick={()=>{draft(selectedId!,true).write('');setPendingText('')}}>×</button>
+                      </div>}
                       <textarea
                         rows={2}
                         value={prompt}
@@ -1314,7 +1443,7 @@ export function App() {
                         onInput={(e) => {
                           const val = (e.target as HTMLTextAreaElement).value;
                           setPrompt(val);
-                          if (selectedIdRef.current) draftsRef.current[selectedIdRef.current] = val;
+                          if (selectedIdRef.current) draft(selectedIdRef.current).write(val);
                         }}
                         onKeyDown={(e) => {
                           if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
@@ -1323,6 +1452,7 @@ export function App() {
                           }
                         }}
                       />
+                      {prompt && <button class="btn-ghost clear-draft" onClick={()=>{draft(selectedId!).write('');setPrompt('')}}>{t(locale,'clearDraft')}</button>}
                       <div class="composer-bar">
                         <div class="composer-opts">
                           <select
@@ -1332,11 +1462,12 @@ export function App() {
                             onChange={(e) => {
                               const nextM = (e.target as HTMLSelectElement).value;
                               setSelectedModel(nextM);
-                              setSelectedEffort('auto');
+                              setSelectedEffort(nextM==='@last'?'@last':'auto');
                             }}
                           >
+                            <option value="@last">{t(locale,'lastModel')} · {lastModel || '—'}</option>
                             <option value="">{t(locale, 'modelAuto')}</option>
-                            {availableModels.map((m) => (
+                            {modelOptions.map((m) => (
                               <option key={m.slug} value={m.slug}>
                                 {m.display_name || m.slug}
                               </option>
@@ -1348,8 +1479,9 @@ export function App() {
                             value={selectedEffort}
                             onChange={(e) => setSelectedEffort((e.target as HTMLSelectElement).value)}
                           >
+                            {selectedModel==='@last' && <option value="@last">{t(locale,'lastDepth')} · {inherits && getEffortsForModel(sendModel).includes(lastDepth)?lastDepth:'Auto'}</option>}
                             <option value="auto">{t(locale, 'effortAuto')}</option>
-                            {getEffortsForModel(selectedModel).map((eff) => (
+                            {getEffortsForModel(sendModel).map((eff) => (
                               <option key={eff} value={eff}>{effortLabel(locale, eff)}</option>
                             ))}
                           </select>
@@ -1364,7 +1496,7 @@ export function App() {
                         <button
                           type="button"
                           class="btn-primary btn-xs"
-                          disabled={!detailMatchesSelected || sending || isSelectedRunning || !prompt.trim()}
+                          disabled={!!pendingText || reviewNeeded || needsSnapshot.current || !detailMatchesSelected || sending || isSelectedRunning || !prompt.trim()}
                           onClick={() => void handleSendFollowup()}
                         >
                           <IconSend /> {t(locale, 'send')}
@@ -1483,7 +1615,7 @@ export function App() {
                   onInput={(e) => setNewWs((e.target as HTMLInputElement).value)}
                 />
                 <datalist id="saved-projects">
-                  {Array.from(projectOptions, ([dir, name]) => (
+                  {visibleProjects.map(([dir, name]) => (
                     <option key={dir} value={dir}>{name}</option>
                   ))}
                 </datalist>
@@ -1512,7 +1644,12 @@ export function App() {
                   </button>
                 ))}
               </div>
+              <RouteHint locale={locale} settings={settings} model={newModel} effort={newEffort} mode={newMode} tier={tier}
+                choose={(model,effort)=>{setNewModel(model);setNewEffort(effort)}}/>
               <div class="composer-opts">
+                <select class="select-xs" value={tier} onChange={e=>setTier(e.currentTarget.value)}>
+                  {['light','standard','complex'].map((v,i)=><option value={v}>{locale.startsWith('zh')?['轻量','标准','复杂'][i]:v}</option>)}
+                </select>
                 <select
                   class="select-xs"
                   aria-label="Model"
@@ -1523,7 +1660,7 @@ export function App() {
                   }}
                 >
                   <option value="">{t(locale, 'modelAuto')}</option>
-                  {availableModels.map((m) => (
+                  {modelOptions.map((m) => (
                     <option key={m.slug} value={m.slug}>{m.display_name || m.slug}</option>
                   ))}
                 </select>
@@ -1617,172 +1754,5 @@ export function App() {
 
       {toast && <div class="toast" role="status">{toast}</div>}
     </div>
-  );
-}
-
-interface TurnViewProps {
-  turn: TurnDetail;
-  locale: Locale;
-  baseDir: string;
-  onOpenFile: (path: string) => void;
-  onSendToAgy: (text: string) => void;
-  onAttachContext: (text: string) => void;
-  onCopy: (text: string) => void;
-}
-
-function TurnView({
-  turn,
-  locale,
-  baseDir,
-  onOpenFile,
-  onSendToAgy,
-  onAttachContext,
-  onCopy,
-}: TurnViewProps) {
-  const [showReasoning, setShowReasoning] = useState(false);
-  const [showCommands, setShowCommands] = useState(false);
-  const [showCommentary, setShowCommentary] = useState(false);
-
-  // Separate progress commentary from final review answer (fixes M12)
-  const nonEmpty = turn.assistant_messages.filter((m) => m.text.trim());
-  const commentaryBlocks = nonEmpty.filter((m) => m.phase === 'commentary');
-  const finalBlocks = nonEmpty.filter((m) => m.phase !== 'commentary');
-  const displayBlocks = finalBlocks.length > 0 ? finalBlocks : nonEmpty;
-  const combinedFinal = displayBlocks.map((b) => b.text).join('\n\n');
-  const findings = useMemo(() => extractReviewFindings(combinedFinal), [combinedFinal]);
-
-  const resolveFile = (p: string) => {
-    if (/^[a-zA-Z]:[\\/]/.test(p) || p.startsWith('/')) return p;
-    return baseDir ? `${baseDir.replace(/[\\/]+$/, '')}/${p}` : p;
-  };
-
-  return (
-    <article class="turn-section">
-      <div class="turn-meta">
-        <span class="turn-badge">{t(locale, 'round', { n: turn.round_index })}</span>
-        <span class={`dot dot-${turn.status}`} />
-        {turn.compacted && <span class="muted small">{locale.startsWith('zh') ? '上下文已压缩' : 'Context compacted'}</span>}
-        {turn.model && <span class="muted mono small">{turn.model}</span>}
-        {turn.effort && <span class="muted small">· {turn.effort}</span>}
-        {turn.duration_ms ? (
-          <span class="muted small tabular">· {(turn.duration_ms / 1000).toFixed(1)}s</span>
-        ) : null}
-        {findings.total > 0 && (
-          <div class="findings-strip">
-            {findings.p0 > 0 && <span class="sev-badge sev-p0">P0 {findings.p0}</span>}
-            {findings.p1 > 0 && <span class="sev-badge sev-p1">P1 {findings.p1}</span>}
-            {findings.p2 > 0 && <span class="sev-badge sev-p2">P2 {findings.p2}</span>}
-          </div>
-        )}
-      </div>
-
-      {turn.prompt && (
-        <div class="user-bubble">
-          <div class="user-bubble-text">{turn.prompt}</div>
-        </div>
-      )}
-
-      {(turn.reasoning_summaries.length > 0 ||
-        turn.commands.length > 0 ||
-        (commentaryBlocks.length > 0 && finalBlocks.length > 0)) && (
-        <div class="fold-bar">
-          {turn.reasoning_summaries.length > 0 && (
-            <button type="button" class="fold-chip" onClick={() => setShowReasoning((v) => !v)}>
-              <IconChevron class={showReasoning ? 'rot-90' : ''} />
-              <span>{t(locale, 'reasoning')} ({turn.reasoning_summaries.length})</span>
-            </button>
-          )}
-          {commentaryBlocks.length > 0 && finalBlocks.length > 0 && (
-            <button type="button" class="fold-chip" onClick={() => setShowCommentary((v) => !v)}>
-              <IconChevron class={showCommentary ? 'rot-90' : ''} />
-              <span>{t(locale, 'progressLog')} ({commentaryBlocks.length})</span>
-            </button>
-          )}
-          {turn.commands.length > 0 && (
-            <button type="button" class="fold-chip" onClick={() => setShowCommands((v) => !v)}>
-              <IconTerminal />
-              <span>{t(locale, 'commands')} ({turn.commands.length})</span>
-            </button>
-          )}
-        </div>
-      )}
-
-      {showReasoning && turn.reasoning_summaries.length > 0 && (
-        <div class="fold-body">
-          {turn.reasoning_summaries.map((r, i) => (
-            <p key={i} class="reasoning-line">{r}</p>
-          ))}
-        </div>
-      )}
-
-      {showCommentary && commentaryBlocks.length > 0 && (
-        <div class="fold-body">
-          {commentaryBlocks.map((blk) => (
-            <MarkdownBlock key={blk.id} text={blk.text} />
-          ))}
-        </div>
-      )}
-
-      {showCommands && turn.commands.length > 0 && (
-        <div class="fold-body">
-          {turn.commands.map((c) => (
-            <div key={c.id} class="cmd-item">
-              <div class="cmd-top">
-                <code class="cmd-str">{c.command}</code>
-                <span class={`badge badge-${c.exit_code === 0 ? 'ok' : c.exit_code == null ? 'warning' : 'error'}`}>
-                  {c.exit_code ?? c.status}
-                </span>
-              </div>
-              {c.output_preview && <pre class="cmd-out">{c.output_preview}</pre>}
-            </div>
-          ))}
-        </div>
-      )}
-
-      {turn.error_reason && <div class="error-banner">{turn.error_reason}</div>}
-
-      <div class="assistant-prose">
-        {displayBlocks.map((blk) => (
-          <MarkdownBlock key={blk.id} text={blk.text} />
-        ))}
-      </div>
-
-      {turn.changed_files.length > 0 && (
-        <div class="changed-files">
-          <span class="muted small">{t(locale, 'changedFiles')}:</span>
-          {turn.changed_files.map((f) => (
-            <button
-              key={f.path}
-              type="button"
-              class="file-chip"
-              onClick={() => onOpenFile(resolveFile(f.path))}
-              title={t(locale, 'openInAgy')}
-            >
-              <IconFile />
-              <span class="mono">{f.path}</span>
-              <span class={`chg-${f.change_type}`}>{f.change_type[0]?.toUpperCase()}</span>
-            </button>
-          ))}
-        </div>
-      )}
-
-      {combinedFinal && (
-        <div class="turn-actions">
-          <button type="button" class="btn-ghost btn-xs" onClick={() => onCopy(combinedFinal)}>
-            <IconCopy /> {t(locale, 'copy')}
-          </button>
-          {mcpBridge.caps.canUpdateContext && (
-            <button type="button" class="btn-ghost btn-xs" onClick={() => onAttachContext(combinedFinal)}>
-              <IconPlus /> {t(locale, 'attachContext')}
-            </button>
-          )}
-          {mcpBridge.caps.canMessage && (
-            <button type="button" class="btn-accent btn-xs" onClick={() => onSendToAgy(combinedFinal)}>
-              <IconSpark /> {t(locale, 'sendToAgy')}
-            </button>
-          )}
-        </div>
-      )}
-    </article>
   );
 }

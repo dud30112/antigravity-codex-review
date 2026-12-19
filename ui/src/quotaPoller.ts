@@ -1,6 +1,7 @@
 // Independent of the session list: a slow detail request must not delay quota.
 export class QuotaPoller {
   private timer?: ReturnType<typeof setTimeout>;
+  private confirmation?: ReturnType<typeof setTimeout>;
   private running = false;
   private visible = false;
   private lastStart = -Infinity;
@@ -15,7 +16,7 @@ export class QuotaPoller {
 
   setVisible(visible: boolean): void {
     this.visible = visible;
-    if (!visible) clearTimeout(this.timer);
+    if (!visible) { clearTimeout(this.timer); clearTimeout(this.confirmation); }
     else this.wake();
   }
 
@@ -29,6 +30,8 @@ export class QuotaPoller {
     const changed = this.running !== running;
     this.running = running;
     if (finished && this.visible) {
+      clearTimeout(this.confirmation);
+      this.confirmation=setTimeout(()=>void this.refresh(true),5000);
       if (this.pending) this.rerun = true;
       else void this.refresh(true);
     } else if (changed) this.schedule();

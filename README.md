@@ -1,8 +1,16 @@
-# Codex Review 0.3.4
+# Codex Review 0.3.5
 
 [简体中文使用与维护说明](./README.zh-CN.md)
 
 Review code, math and documents in Antigravity, delegate implementation tasks and manage local Codex sessions from the same Preact panel.
+
+## Changes in 0.3.5
+
+- Failed detail loads retry from a full snapshot. Use diagnostics to open the record directory or rebuild a thread index. Follow-ups check revisions and incomplete writes. Restore a failed send alongside a newer draft. Verify delivery before resending. Drafts and pending messages use plain-text panel storage until cleared, with an in-memory fallback.
+- A single scan supplies the filtered list, archive count and global activity. Stable native conversations use a disposable SQLite index of summaries and byte positions after the first open. Changed, active and merged histories use the parser. The panel loads up to 12 recent turns, targeting 512 KiB of text. Expand long answers and command logs on demand. Jump within loaded turns, collapse logs, show Q&A or return to the latest update.
+- Combine source, status, project and date filters. Try `project:"my project" model:example after:2026-01-01 status:completed`, `file:main.py` or `in:body keyword`. Dates use the update day with an inclusive lower and exclusive upper bound. Optional body search reads prompts and final replies without persisting a full-text copy. Mixed origin is inferred. Select a project to edit its local alias. Recent projects and aliases are keyed by path.
+- Follow-ups reuse a recognized previous model and compatible effort, with automatic fallback. New tasks support light, standard and complex tiers. Preview uses recent quota. Dispatch checks applicable guardrails again for automatic and inherited choices. Explicit model selection takes priority.
+- Separate warning and downgrade thresholds accept 5–90% inclusive. Defaults are 20% and 15%. Existing weekly thresholds migrate to both fields. Global completion triggers an immediate quota check and one follow-up after about five seconds.
 
 ## Changes in 0.3.4
 
@@ -60,7 +68,7 @@ cd ..
 Run backend tests & benchmark:
 ```bash
 python -m pytest -q tests
-node --experimental-strip-types --test ui/quotaPoller.test.mjs ui/sessionView.test.mjs
+node --experimental-strip-types --test ui/*.test.mjs
 node tests/test_markdown.mjs
 python scripts/bench.py
 ```
@@ -69,3 +77,7 @@ python scripts/bench.py
 
 MIT License — see [LICENSE](./LICENSE).  
 Inspired by and refactored from [LIU423/agy-codex-orbit](https://github.com/LIU423/agy-codex-orbit) (MIT).
+
+Optional browser regression with Chrome and playwright-core available to Node. The mock host sends no Codex tasks.
+
+    node tests/review_browser.cjs

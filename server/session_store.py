@@ -25,6 +25,8 @@ from server.models import (
     TurnDetail,
     TurnStatus,
 )
+from server.page_index import PageIndex
+from server.session_search import matches as matches_search
 from server.rollout_parser import STALE_RUNNING_SECONDS, RolloutParseState, _normalize_project_dir
 
 
@@ -284,6 +286,7 @@ def _merge_summary_with_delegation(
     latest = rec.rounds[-1]
     updates: dict[str, object] = {
         "is_delegated": True,
+        "mixed": round_count > len(rec.rounds),
         "source_model": latest.source_model,
         "isolation_mode": rec.isolation_mode,
         "worktree_path": rec.worktree_path,
@@ -349,6 +352,9 @@ class SessionStore:
         self.delegation_store = delegation_store
 
         self._cache_lock = threading.RLock()
+        self.pages = PageIndex(delegation_store.data_dir) if delegation_store else None
+        self._shared_catalog = None
+        self._expanded = None
         self._states_by_path: dict[Path, RolloutParseState] = {}
         self._path_by_session_id: dict[str, Path] = {}
         self._headers: dict[Path, tuple[tuple[int, int], str]] = {}
@@ -400,6 +406,8 @@ class SessionStore:
             })
         except OSError:
             return  # The cache is optional. Retry on the next scan.
+        if self.pages:
+            self.pages.prune(set(entries))
         self._summary_cache_dirty = False
 
     def _remember_rollout_summary(self, state: RolloutParseState, summary: SessionSummary | None = None) -> None:
@@ -551,28 +559,6 @@ class SessionStore:
         round_count = len(_merge_turns_with_delegation(turns, delegation))
         return _merge_summary_with_delegation(summary, delegation, round_count)
 
-    @staticmethod
-    def _matches_query(summary: SessionSummary, q: str) -> bool:
-        if not q:
-            return True
-        haystack = " ".join(
-            filter(
-                None,
-                [
-                    summary.title,
-                    summary.project_dir,
-                    summary.project_name,
-                    summary.model,
-                    summary.reasoning_effort,
-                    summary.git_branch,
-                    summary.session_id,
-                    summary.source_model,
-                    summary.isolation_mode,
-                ],
-            )
-        ).lower()
-        return q in haystack
-
     def list_sessions(
         self,
         *,
@@ -585,12 +571,42 @@ class SessionStore:
         with self._cache_lock:
             return self._list_sessions(query=query, limit=limit, archived=archived, now_ts=now_ts, project_dir=project_dir)
 
+    def listing(self, **kwargs):
+        """One discovery pass for filtered rows, the archive badge and global activity."""
+        with self._cache_lock:
+            self._shared_catalog = self._catalog()
+            try:
+                rows = self.list_sessions(**kwargs)
+                archived = self.count_archived_sessions()
+                running = set()
+                cache = self._load_summary_cache()
+                now = time.time()
+                for sid, (stat, path) in self._shared_catalog.items():
+                    if self._is_in_archived_dir(path) or now - stat.st_mtime > STALE_RUNNING_SECONDS:
+                        continue
+                    entry = cache.get(_summary_cache_key(path))
+                    if not entry or (entry.mtime_ns,entry.size) != (stat.st_mtime_ns,stat.st_size):
+                        try:
+                            self._remember_rollout_summary(self._ensure_state(path))
+                        except OSError:
+                            continue
+                        entry = cache.get(_summary_cache_key(path))
+                    if entry and not entry.is_subagent and entry.summary.status == "running":
+                        running.add(sid)
+                for rec in self._delegations_map().values():
+                    if not rec.archived and any(r.status=="running" for r in rec.rounds):
+                        running.add(rec.session_id or rec.record_id)
+                return rows, archived, sorted(running)
+            finally:
+                self._shared_catalog = None
+
     def count_archived_sessions(self) -> int:
         with self._cache_lock:
             return len(self._list_sessions(query="", limit=None, archived=True, now_ts=None))
 
     def invalidate_session(self, session_id: str) -> None:
         with self._cache_lock:
+            self._expanded = None
             cached_path = self._path_by_session_id.pop(session_id, None)
             if cached_path is not None:
                 self._states_by_path.pop(cached_path, None)
@@ -625,7 +641,7 @@ class SessionStore:
         now_ts: float | None = None,
     ) -> list[SessionSummary]:
         self._refresh_session_index()
-        catalog = self._catalog()
+        catalog = self._shared_catalog if self._shared_catalog is not None else self._catalog()
         files = sorted((item for item in catalog.values() if self._is_in_archived_dir(item[1]) == archived),
                        key=lambda item: item[0].st_mtime_ns, reverse=True)
         delegations = self._delegations_map()
@@ -634,7 +650,15 @@ class SessionStore:
         def matches(summary: SessionSummary) -> bool:
             if project_dir and (not summary.project_dir or os.path.normcase(os.path.normpath(summary.project_dir)) != project_dir):
                 return False
-            return self._matches_query(summary, q)
+            if not q:
+                return True
+            def details():
+                with suppress(OSError):
+                    item,_ = self._get_session_detail(summary.session_id, now_ts=now_ts,indexed=True)
+                    if item:
+                        return item.turns
+                return []
+            return matches_search(summary,q,details)
 
         summaries: list[SessionSummary] = []
         seen_session_ids: set[str] = set()
@@ -873,6 +897,75 @@ class SessionStore:
         return json.dumps([meta, str(path), self._path_info.get(sid), self._index_titles.get(sid),
                            stale, state.file_mtime_ns], ensure_ascii=False)
 
+    def expand(self, sid: str, number: int, tid: str, revision: str):
+        with self._cache_lock:
+            key = sid, number, tid, revision
+            if self._expanded and self._expanded[0] == key:
+                _, stamp, path, size, mtime, value = self._expanded
+                if time.monotonic()-stamp < 30 and self.matches_snapshot(sid, json.dumps([path,mtime,size])):
+                    return value
+            detail, rev = self.page(sid, 1, number+1)
+            if not detail or rev != revision or not detail.turns or detail.turns[0].turn_id != tid:
+                raise ValueError("Session changed. Refresh and expand again.")
+            turn = detail.turns[0].model_copy()
+            if detail.rollout_path and any(c.output_truncated for c in turn.commands):
+                path = Path(detail.rollout_path)
+                expanded = self.pages.read(path,1,number+1,True) if self.pages and not self._get_delegation(sid) else None
+                if expanded and expanded.turns and expanded.turns[0].turn_id==tid:
+                    turn.commands = expanded.turns[0].commands
+                else:
+                    state = RolloutParseState(path=path,full_outputs=True)
+                    state.feed_file()
+                    matching = state.build_turns(only_ids={tid})
+                    if matching:
+                        turn = turn.model_copy(update={"commands":matching[0].commands})
+                stat = path.stat()
+                if (stat.st_size,stat.st_mtime_ns)!=(detail.file_size,detail.file_mtime_ns):
+                    raise ValueError("Session changed. Refresh and expand again.")
+            content = turn.model_dump_json()
+            if detail.rollout_path and len(content)>65536:
+                self._expanded = (key, time.monotonic(), detail.rollout_path, detail.file_size,
+                                  detail.file_mtime_ns, content)
+            return content
+
+    def rebuild_page(self, sid: str, limit: int, before: int):
+        """Bypass only the affected thread's caches and re-read the source."""
+        with self._cache_lock:
+            path, _ = self._resolve_session_path(sid)
+            if path:
+                self._states_by_path.pop(path, None)
+                self._headers.pop(path, None)
+                self._load_summary_cache().pop(_summary_cache_key(path), None)
+                self._expanded = None
+            detail, revision = self.get_session_detail(sid)
+            if detail and limit > 0:
+                end = min(len(detail.turns),before-1) if before>0 else len(detail.turns)
+                detail = detail.model_copy(update={"turns":detail.turns[max(0,end-limit):end]})
+            return detail, revision
+
+    def page(self, sid: str, limit: int, before: int):
+        if limit <= 0:
+            return self.get_session_detail(sid)
+        with self._cache_lock:
+            self._refresh_session_index()
+            # Merged delegation timelines may contain synthetic or replaced turns.
+            if self.pages and not self._get_delegation(sid):
+                path, archived = self._resolve_session_path(sid)
+                if path and path not in self._states_by_path:
+                    cached = self.pages.read(path, limit, before)
+                    if cached and cached.summary.session_id == sid:
+                        cached.summary = self._apply_summary_context(cached.summary, cached.file_mtime_ns, None)
+                        cached.summary.archived = archived
+                        cached.path_source, cached.candidate_count = self._path_info[sid]
+                        revision = json.dumps(["", str(path), self._path_info[sid], self._index_titles.get(sid),
+                                               False, cached.file_mtime_ns], ensure_ascii=False)
+                        return cached, revision
+            detail, rev = self.get_session_detail(sid)
+            if detail:
+                end = min(len(detail.turns),before-1) if before>0 else len(detail.turns)
+                detail = detail.model_copy(update={"turns":detail.turns[max(0,end-limit):end]})
+            return detail, rev
+
     def get_session_detail(
         self,
         session_id: str,
@@ -903,6 +996,10 @@ class SessionStore:
             indexed_title=self._index_titles.get(state.session_id),
             now_ts=now_ts,
         )
+        if self.pages and not delegation and state._indexed != state.file_mtime_ns:
+            # Store the unmodified title so a later rename can be resolved independently.
+            self.pages.save(state, state.build_detail(now_ts=state.file_mtime_ns/1e9))
+            state._indexed = state.file_mtime_ns
         merged_turns = _merge_turns_with_delegation(detail.turns, delegation)
         merged_summary = _merge_summary_with_delegation(detail.summary, delegation, len(merged_turns))
         if merged_summary.archived != path_archived:
@@ -974,6 +1071,13 @@ class SessionStore:
             )
 
         state = self._states_by_path.get(path)
+        if state is None and self.pages and not delegation and after_meta_ts:
+            stamp = path.stat()
+            rev = json.dumps(["", str(path), self._path_info[resolved_sid], self._index_titles.get(resolved_sid),
+                              False, stamp.st_mtime_ns], ensure_ascii=False)
+            if after_meta_ts == rev and after_cursor == stamp.st_size and self.pages.read(path, 0, 0):
+                return SessionDelta(session_id=resolved_sid,changed=False,cursor=after_cursor,
+                                    file_size=after_cursor), rev
         if state is None:
             state = RolloutParseState(path=path)
         self._retain_state(path, state)

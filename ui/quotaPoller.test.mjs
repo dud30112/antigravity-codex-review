@@ -25,17 +25,20 @@ test("open, idle, running, completion, focus and visibility", async (t) => {
   poller.activity(false, true);
   await tick(0);
   assert.equal(reads, 5);
-  await tick(15_000);
+  await tick(4999);
   assert.equal(reads, 5);
+  await tick(1);
+  assert.equal(reads, 6);
+  await tick(10000);
   poller.wake();
   await tick(0);
-  assert.equal(reads, 6);
+  assert.equal(reads, 7);
   poller.setVisible(false);
   await tick(90_000);
-  assert.equal(reads, 6);
+  assert.equal(reads, 7);
   poller.setVisible(true);
   poller.wake();
-  assert.equal(reads, 7);
+  assert.equal(reads, 8);
   poller.setVisible(false);
 });
 

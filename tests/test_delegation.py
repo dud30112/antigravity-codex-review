@@ -137,7 +137,7 @@ def test_live_max_guardrail_only_checks_automatic_dispatch(
     def query(*, codex_bin: Path, data_dir: Path, use_cache: bool, max_age_seconds: float) -> dict:
         assert data_dir == tmp_path / "plugin-data"
         assert use_cache is True
-        assert max_age_seconds == 60.0
+        assert max_age_seconds == 10.0
         probes.append(codex_bin)
         return {"codex": {"available": True, "primary": {"remaining_percent": 0}}}
 

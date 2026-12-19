@@ -294,6 +294,9 @@ class RolloutParseState:
     turn_order: list[str] = field(default_factory=list)
     active_turn_id: str | None = None
     spawned_thread_ids: list[str] = field(default_factory=list)
+    full_outputs: bool = False
+    _indexed: int | None = None
+    lines: dict[str, list[int]] = field(default_factory=dict)
     _synthetic_turn_seq: int = 0
 
     def __post_init__(self) -> None:
@@ -363,7 +366,7 @@ class RolloutParseState:
                 stripped = raw.strip()
                 if not stripped:
                     continue
-                if any(marker in stripped for marker in _SKIP_TYPE_MARKERS):
+                if any(marker in stripped[:160] for marker in _SKIP_TYPE_MARKERS):
                     continue
                 try:
                     rec = json.loads(stripped.decode("utf-8", errors="replace"))
@@ -371,6 +374,13 @@ class RolloutParseState:
                     continue
                 if isinstance(rec, dict):
                     self._apply_record(rec)
+                    # Structured turns do not use the duplicate response_item fallback.
+                    kind = rec.get("type")
+                    body = rec.get("payload")
+                    user = isinstance(body, dict) and body.get("role") == "user"
+                    fallback = kind == "response_item" and (not self.has_structured_items or user)
+                    if self.active_turn_id and (kind in ("event_msg", "turn_context", "compacted") or fallback):
+                        self.lines.setdefault(self.active_turn_id, []).append(line_start)
                     parsed_any = True
 
         dirty_ids = [tid for tid in self.turn_order if self.turns_by_id[tid].dirty]
@@ -393,6 +403,8 @@ class RolloutParseState:
         self.has_structured_items = False
         self.turns_by_id.clear()
         self.turn_order.clear()
+        self.lines.clear()
+        self._indexed = None
         self.active_turn_id = None
         self.spawned_thread_ids.clear()
         self._synthetic_turn_seq = 0
@@ -604,7 +616,7 @@ class RolloutParseState:
         if itype == "UserMessage":
             text = _extract_content_text(item.get("content"))
             if text and not _is_system_boilerplate(text):
-                clipped, _ = _truncate(text, MAX_PROMPT_CHARS)
+                clipped = text
                 if not turn.prompt:
                     turn.prompt = clipped
                 elif clipped not in turn.prompt:
@@ -645,6 +657,8 @@ class RolloutParseState:
             cmd_str = _format_command(item.get("command"), item.get("parsed_cmd"))
             raw_out = item.get("aggregated_output")
             preview, truncated = _truncate(raw_out if isinstance(raw_out, str) else "", MAX_OUTPUT_PREVIEW_CHARS)
+            if self.full_outputs and truncated:
+                preview, truncated = raw_out, False
             exit_code = item.get("exit_code")
             record = CommandRecord(
                 id=item_id,
@@ -699,7 +713,7 @@ class RolloutParseState:
                 return
             if role == "user":
                 if not turn.fallback_prompt and not _is_system_boilerplate(text):
-                    turn.fallback_prompt, _ = _truncate(text, MAX_PROMPT_CHARS)
+                    turn.fallback_prompt = text
                     turn.dirty = True
             elif role == "assistant":
                 msg_id = str(pl.get("id") or f"resp:{len(turn.fallback_message_order)}")
@@ -768,6 +782,8 @@ class RolloutParseState:
             if m_wall:
                 duration_ms = int(float(m_wall.group(1)) * 1000)
             preview, truncated = _truncate(raw_out, MAX_OUTPUT_PREVIEW_CHARS)
+            if self.full_outputs and truncated:
+                preview, truncated = raw_out, False
             existing = turn.fallback_commands_by_id[call_id]
             turn.fallback_commands_by_id[call_id] = existing.model_copy(
                 update={

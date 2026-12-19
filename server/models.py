@@ -90,6 +90,8 @@ class DelegationSessionRecord(BaseModel):
 
 
 class TurnDetail(BaseModel):
+    deferred: bool = False
+    preview_only: bool = False
     compacted: bool = False
     round_index: int
     turn_id: str
@@ -118,6 +120,7 @@ class TurnDetail(BaseModel):
 
 
 class SessionSummary(BaseModel):
+    mixed: bool = False
     session_id: str
     title: str
     project_dir: str
