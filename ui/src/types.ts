@@ -1,4 +1,4 @@
-export type SessionStatus = 'running' | 'completed' | 'aborted' | 'idle';
+export type SessionStatus = 'running' | 'completed' | 'aborted' | 'idle' | 'awaiting_confirmation';
 export type IsolationMode = 'read-only' | 'worktree' | 'workspace-write';
 
 export interface CommandRecord {
@@ -60,6 +60,9 @@ export interface TurnDetail {
   command_count: number;
   changed_file_count: number;
   error_reason?: string | null;
+  desktop_model?: string | null;
+  desktop_reasoning_effort?: string | null;
+  desktop_warning?: string | null;
   error_code?: string | null;
   token_usage?: TokenUsageSummary | null;
 }

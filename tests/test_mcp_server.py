@@ -837,7 +837,8 @@ def test_session_launch_reasoning_effort(
 
 
 def test_runtime_pointer_preserves_virtualenv_executable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    pointer = tmp_path / "runtime.json"
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    pointer = tmp_path / "antigravity-codex-review" / "runtime.json"
     data_dir = tmp_path / "data"
     executable = tmp_path / ".venv" / "bin" / "python"
     base_executable = tmp_path / "base" / "python"
@@ -846,7 +847,6 @@ def test_runtime_pointer_preserves_virtualenv_executable(tmp_path: Path, monkeyp
     def resolve_executable(path: Path, *args, **kwargs) -> Path:
         return base_executable if path == executable else resolve(path, *args, **kwargs)
 
-    monkeypatch.setattr("server.main.runtime_pointer_path", lambda: pointer)
     monkeypatch.setattr("server.main.sys.executable", str(executable))
     monkeypatch.setattr(Path, "resolve", resolve_executable)
 

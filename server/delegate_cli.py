@@ -22,6 +22,7 @@ import tempfile
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
 from math import isfinite
@@ -69,11 +70,12 @@ from server.routing_policy import (
 MAX_FINAL_SUMMARY_CHARS = 1800
 MAX_ERROR_CHARS = 600
 MAX_STORED_OUTPUTS = 200
-THREAD_WRITER_CONFLICT_MARKERS = ("already has an active writer", "thread-store conflict")
+DEFAULT_WRITER_WAIT_SECONDS = 60.0
 THREAD_WRITER_BUSY_SUMMARY = (
-    "Thread is currently open in Codex Desktop (active writer conflict). "
-    "Continue there or close/unload the thread in Codex Desktop, then retry."
+    "原会话仍被其他写入者占用，复审尚未开始。请等待当前任务结束，或在占用该会话的客户端释放会话，"
+    "核对最新消息后使用原 session_id 重试。可保持 Codex Review 面板打开，无需新建会话。"
 )
+THREAD_CHANGED_SUMMARY = "等待期间原会话发生变化，已停止自动重试。请刷新并核对最新消息后在原会话继续。"
 MAX_CHANGED_FILES = 60
 DEFAULT_POST_TURN_GRACE_SECONDS = 15.0
 
@@ -146,39 +148,25 @@ def build_codex_command(
     if web_search:
         prefix.append("--search")
 
+    sandbox = "read-only" if isolation_mode == "read-only" else "workspace-write"
     if session_id:
         cmd = [*prefix, "exec", "resume", "--json", "-o", str(last_message_file)]
-        if isolation_mode == "read-only":
-            cmd.extend(["-c", 'sandbox_mode="read-only"'])
-        elif isolation_mode in ("worktree", "workspace-write"):
-            cmd.extend(["-c", 'sandbox_mode="workspace-write"'])
-        if reasoning_effort:
-            cmd.extend(["-c", f'model_reasoning_effort="{reasoning_effort}"'])
-        if model and model.strip().lower() != MODEL_INHERIT:
-            cmd.extend(["-m", model])
-        if skip_git_check:
-            cmd.append("--skip-git-repo-check")
-        cmd.extend([session_id, "-"])
-        return cmd
+        cmd.extend(["-c", f'sandbox_mode="{sandbox}"'])
+    else:
+        cmd = [*prefix, "exec", "-C", str(exec_cwd), "-s", sandbox, "--json", "-o", str(last_message_file)]
 
-    sandbox = "read-only" if isolation_mode == "read-only" else "workspace-write"
-    cmd = [
-        *prefix,
-        "exec",
-        "-C",
-        str(exec_cwd),
-        "-s",
-        sandbox,
-        "--json",
-        "-o",
-        str(last_message_file),
-    ]
+    if sys.platform == "win32":
+        # Windows Codex CLI 0.179 can spend ~17 s flushing analytics after
+        # turn.completed. Scope this override to exec, including exec resume.
+        cmd.extend(["-c", "analytics.enabled=false"])
     if reasoning_effort:
         cmd.extend(["-c", f'model_reasoning_effort="{reasoning_effort}"'])
     if model and model.strip().lower() != MODEL_INHERIT:
         cmd.extend(["-m", model])
     if skip_git_check:
         cmd.append("--skip-git-repo-check")
+    if session_id:
+        cmd.append(session_id)
     cmd.append("-")
     return cmd
 
@@ -518,6 +506,14 @@ def run_delegation(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         return (1 if result["errors"] else 0), result
 
     store = DelegationStore(data_dir=args.data_dir)
+    if args.ack_desktop_removed:
+        from server.desktop_queue import reconcile
+        rec = store.get_by_run_id(args.ack_desktop_removed)
+        if rec and rec.rounds and rec.rounds[-1].run_id == args.ack_desktop_removed:
+            checked = reconcile(store, rec, rec.rounds[-1], removed=True).rounds[-1]
+            if checked.error_code == "desktop_removed":
+                return 0, {"status": "acknowledged", "run_id": checked.run_id, "session_id": rec.session_id}
+        return 1, {"status": "failed", "error": "未确认移除。请核对桌面原会话、队列及运行状态。"}
     catalog = read_codex_model_catalog()
     catalog_efforts = _catalog_efforts(catalog)
     new_settings = {
@@ -607,6 +603,294 @@ def run_delegation(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         if latest and any(rnd.run_id == reserved_round.run_id and rnd.status == "running" for rnd in latest.rounds):
             store.update_round(reserved_round.run_id, status="failed", error_summary=summary["error"], ended=True)
     return code, summary
+
+
+@dataclass
+class _Attempt:
+    state: dict[str, Any]
+    exit_code: int
+    stderr: str = ""
+    warning: str | None = None
+    exited: bool = True
+    writer_busy: bool = False
+
+
+def _read_windows_stdout(proc: subprocess.Popen[str], emit: Callable[[str], None]) -> bool:
+    """Drain the CLI's pipe even when a background helper inherits the write handle."""
+    import _winapi
+    import msvcrt
+
+    assert proc.stdout is not None
+    fd = proc.stdout.fileno()
+    handle = msvcrt.get_osfhandle(fd)
+    tail = bytearray()
+    eof = True
+    while True:
+        # Check exit *before* inspecting buffered bytes to avoid losing the last
+        # event if the CLI writes and exits between these two calls.
+        exited = proc.poll() is not None
+        try:
+            available, _ = _winapi.PeekNamedPipe(handle, 0)
+        except BrokenPipeError:
+            break
+        if not available:
+            if exited:
+                # A helper still owns the pipe. Require a clean EOF before
+                # automatically replaying a pre-start writer conflict.
+                eof = False
+                break
+            time.sleep(0.03)
+            continue
+        chunk = os.read(fd, min(available, 65536))
+        if not chunk:
+            break
+        parts = chunk.split(b"\n")
+        tail.extend(parts[0])
+        if len(parts) > 1:
+            emit(tail.decode("utf-8", errors="replace"))
+            for line in parts[1:-1]:
+                emit(line.decode("utf-8", errors="replace"))
+            tail = bytearray(parts[-1])
+    if tail:
+        emit(tail.decode("utf-8", errors="replace"))
+    return eof
+
+
+def _run_codex_attempt(
+    *, args: argparse.Namespace, store: DelegationStore, run_id: str, cmd: list[str],
+    exec_cwd: Path, prompt: str, last_msg_file: Path, hard_deadline: float,
+    on_thread: Callable[[str], None],
+) -> _Attempt:
+    state: dict[str, Any] = {
+        "session_id": args.session_id,
+        "turn_id": None,
+        "command_count": 0,
+        "changed_files": set(),
+        "last_agent_message": "",
+        "error": None,
+        "turn_completed": False,
+        "turn_failed": False,
+        "turn_finished_mono": None,
+    }
+
+    # Redirect stderr to a temp file rather than PIPE to prevent Windows 4 KB
+    # anonymous pipe buffer deadlocks when Codex emits verbose warnings/subagent logs.
+    stderr_file = last_msg_file.parent / "stderr.log"
+    stderr_fh = stderr_file.open("w+", encoding="utf-8", errors="replace")
+
+    creationflags = (subprocess.CREATE_NEW_PROCESS_GROUP | getattr(subprocess, "CREATE_NO_WINDOW", 0)) if sys.platform == "win32" else 0
+    child_env = None
+    if sys.platform == "win32":
+        child_env = os.environ.copy()
+        child_env.setdefault("PYTHONIOENCODING", "utf-8")
+    proc = subprocess.Popen(
+        cmd,
+        env=child_env,
+        cwd=str(exec_cwd),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=stderr_fh,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        creationflags=creationflags,
+        start_new_session=sys.platform != "win32",
+    )
+    registration = store.update_round(run_id, child_pid=proc.pid)
+    active = next((r for r in registration.rounds if r.run_id == run_id), None) if registration else None
+    if active is None or active.status != "running":
+        # Cancellation may land between the reservation check and Popen.
+        # Do not send the prompt after it has been withdrawn.
+        terminate_process_tree(proc.pid, wait_seconds=1.5)
+        with suppress(subprocess.TimeoutExpired, OSError):
+            proc.wait(timeout=2)
+        for stream in (proc.stdin, proc.stdout, stderr_fh):
+            if stream:
+                with suppress(OSError):
+                    stream.close()
+        state["error"] = "Delegation stopped before dispatch."
+        return _Attempt(state, 1)
+
+    assert proc.stdin is not None
+    assert proc.stdout is not None
+
+    try:
+        proc.stdin.write(prompt)
+        proc.stdin.flush()
+        proc.stdin.close()
+    except OSError:
+        pass
+
+    line_queue: queue.Queue[str | None] = queue.Queue()
+    stdout_complete = False
+
+    def _read_stdout_lines() -> None:
+        nonlocal stdout_complete
+        try:
+            assert proc.stdout is not None
+            if sys.platform == "win32":
+                stdout_complete = _read_windows_stdout(proc, line_queue.put)
+                return
+            for raw_line in proc.stdout:
+                line_queue.put(raw_line)
+            stdout_complete = True
+        except OSError:
+            pass
+        finally:
+            line_queue.put(None)
+
+    reader = threading.Thread(target=_read_stdout_lines, name="codex-stdout-reader", daemon=True)
+    reader.start()
+
+    post_turn_grace = max(0.5, float(getattr(args, "post_turn_grace", DEFAULT_POST_TURN_GRACE_SECONDS)))
+    resume_unconfirmed = True
+    last_msg_seen_mono: float | None = None
+    last_stdout_mono = time.monotonic()
+    forced_post_turn_exit = False
+    warning_note: str | None = None
+    exit_code: int = 1
+
+    try:
+        while True:
+            now = time.monotonic()
+            if now >= hard_deadline:
+                terminate_process_tree(proc.pid, wait_seconds=2.0)
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+                exit_code = 124
+                state["error"] = f"Codex delegation timed out after {args.timeout}s."
+                break
+
+            if state["turn_finished_mono"] is not None:
+                if (now - state["turn_finished_mono"]) >= post_turn_grace:
+                    forced_post_turn_exit = True
+                    break
+            elif last_msg_file.is_file():
+                try:
+                    if last_msg_file.stat().st_size > 0:
+                        if last_msg_seen_mono is None:
+                            last_msg_seen_mono = now
+                        elif (now - last_msg_seen_mono) >= post_turn_grace and (now - last_stdout_mono) >= post_turn_grace:
+                            forced_post_turn_exit = True
+                            break
+                except OSError:
+                    pass
+
+            try:
+                raw_item = line_queue.get(timeout=0.25)
+            except queue.Empty:
+                if proc.poll() is not None and not reader.is_alive():
+                    break
+                continue
+
+            if raw_item is None:
+                break
+            last_stdout_mono = time.monotonic()
+            line = raw_item.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                resume_unconfirmed = False
+                continue
+            if not isinstance(rec, dict):
+                resume_unconfirmed = False
+                continue
+            if rec.get("type") != "error" or state["error"]:
+                # Once Codex has acknowledged a thread/turn or produced any work,
+                # replaying the prompt could duplicate the request.
+                if resume_unconfirmed and active.waiting_for_writer:
+                    store.update_round(run_id, waiting_for_writer=False)
+                resume_unconfirmed = False
+            _parse_json_event(rec, state=state, store=store, run_id=run_id)
+            if state["session_id"] and rec.get("type") != "error":
+                on_thread(state["session_id"])
+
+        if forced_post_turn_exit and proc.poll() is not None:
+            exit_code = proc.returncode
+        elif forced_post_turn_exit:
+            terminate_process_tree(proc.pid, wait_seconds=2.0)
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+            has_output_msg = bool(state["last_agent_message"]) or (
+                last_msg_file.is_file() and last_msg_file.stat().st_size > 0
+            )
+            if (state["turn_completed"] or has_output_msg) and not state["turn_failed"] and not state["error"]:
+                exit_code = 0
+                warning_note = (
+                    "Codex CLI did not exit after completing the turn; lingering process tree was cleaned up automatically."
+                )
+            else:
+                exit_code = proc.returncode if proc.returncode is not None else 1
+        elif exit_code != 124:
+            remaining = max(1.0, min(post_turn_grace, hard_deadline - time.monotonic()))
+            try:
+                exit_code = proc.wait(timeout=remaining)
+            except subprocess.TimeoutExpired:
+                terminate_process_tree(proc.pid, wait_seconds=2.0)
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+                has_output_msg = bool(state["last_agent_message"]) or (
+                    last_msg_file.is_file() and last_msg_file.stat().st_size > 0
+                )
+                if (state["turn_completed"] or has_output_msg) and not state["turn_failed"] and not state["error"]:
+                    exit_code = 0
+                    warning_note = (
+                        "Codex CLI closed stdout but did not exit in time; lingering process tree was cleaned up automatically."
+                    )
+                else:
+                    exit_code = 124
+                    state["error"] = f"Codex delegation timed out waiting for process exit."
+    except KeyboardInterrupt:
+        terminate_process_tree(proc.pid, wait_seconds=1.5)
+        exit_code = 130
+        state["error"] = "Delegation interrupted."
+    finally:
+        try:
+            proc.stdout.close()
+        except OSError:
+            pass
+        try:
+            stderr_fh.close()
+        except OSError:
+            pass
+
+    raw_err = ""
+    with suppress(OSError):
+        raw_err = decode_output(stderr_file.read_bytes()).strip()
+    exited = proc.poll() is not None
+    # An explicit error event outranks unrelated diagnostics printed to stderr.
+    diagnostic = (state["error"] or raw_err).casefold()
+    rejected = bool(
+        args.session_id and resume_unconfirmed and stdout_complete and exited and exit_code not in (124, 130)
+        and (exit_code or state["error"]) and not state["turn_id"]
+        and not (last_msg_file.exists() and last_msg_file.stat().st_size)
+        and ("already has an active writer" in diagnostic
+             or re.search(r"thread/resume:\s*thread-store conflict\s*$", diagnostic, re.MULTILINE))
+    )
+    return _Attempt(state, exit_code, raw_err[-4000:], warning_note, exited, rejected)
+
+
+def _wait_for_writer(store: DelegationStore, sid: str, run_id: str, until: float) -> bool:
+    """Wait outside SQLite reservations. A cancelled or removed round must never be relaunched."""
+    while True:
+        record = store.get_by_session_id(sid, verify_liveness=False)
+        if not record or record.archived or not record.rounds:
+            return False
+        active = record.rounds[-1]
+        if active.run_id != run_id or active.status != "running":
+            return False
+        remaining = until - time.monotonic()
+        if remaining <= 0:
+            return True
+        time.sleep(min(remaining, 0.25))
 
 
 def _execute_delegation(
@@ -756,10 +1040,12 @@ def _execute_delegation(
         }
 
     baseline = workspace_changes.snapshot(exec_cwd) if isolation_mode != "read-only" and not skip_git_check else None
-    snapshot = os.environ.pop("CODEX_REVIEW_SNAPSHOT", "")
-    if reserved_round and args.session_id and snapshot:
+    panel_snapshot = os.environ.pop("CODEX_REVIEW_SNAPSHOT", "")
+    if args.session_id:
         from server.session_store import SessionStore
-        if not SessionStore().matches_snapshot(args.session_id, snapshot):
+        sessions = SessionStore()
+        snapshot = sessions.resume_snapshot(args.session_id)
+        if reserved_round and panel_snapshot and snapshot != panel_snapshot:
             tmp_dir.rmdir()
             return 1, {"status": "failed", "error": "Codex 会话已在其他窗口更新，请检查后重发。"}
 
@@ -782,7 +1068,13 @@ def _execute_delegation(
             prior = store.get_by_session_id(args.session_id) if args.session_id else None
             same_thread = prior and any(r.status in BUSY_STATES for r in prior.rounds)
             collision = conflicts(store, workspace_dir, isolation_mode, str(worktree_path) if worktree_path else None)
-            if same_thread or collision == "writer":
+            if same_thread:
+                tmp_dir.rmdir()
+                return 1, {
+                    "status": "failed", "error_code": "session_busy", "session_id": args.session_id,
+                    "error": "原会话已有派单正在执行或等待。请先查看该轮状态，勿重复派单或新开会话。",
+                }
+            if collision == "writer":
                 tmp_dir.rmdir()
                 return 1, {"status":"failed", "error":"Session or workspace busy. Retry after the active task exits."}
             _, round_rec = store.start_round(
@@ -801,69 +1093,6 @@ def _execute_delegation(
             )
 
     start_mono = time.perf_counter()
-    state: dict[str, Any] = {
-        "session_id": args.session_id,
-        "turn_id": None,
-        "command_count": 0,
-        "changed_files": set(),
-        "last_agent_message": "",
-        "error": None,
-        "turn_completed": False,
-        "turn_failed": False,
-        "turn_finished_mono": None,
-    }
-
-    # Redirect stderr to a temp file rather than PIPE to prevent Windows 4 KB
-    # anonymous pipe buffer deadlocks when Codex emits verbose warnings/subagent logs.
-    stderr_file = tmp_dir / "stderr.log"
-    stderr_fh = stderr_file.open("w+", encoding="utf-8", errors="replace")
-
-    creationflags = (subprocess.CREATE_NEW_PROCESS_GROUP | getattr(subprocess, "CREATE_NO_WINDOW", 0)) if sys.platform == "win32" else 0
-    child_env = None
-    if sys.platform == "win32":
-        child_env = os.environ.copy()
-        child_env.setdefault("PYTHONIOENCODING", "utf-8")
-    proc = subprocess.Popen(
-        cmd,
-        env=child_env,
-        cwd=str(exec_cwd),
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=stderr_fh,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        creationflags=creationflags,
-        start_new_session=sys.platform != "win32",
-    )
-    registration = store.update_round(run_id, child_pid=proc.pid)
-    active = next((r for r in registration.rounds if r.run_id == run_id), None) if registration else None
-    if active is None or active.status != "running":
-        # Cancellation may land between the reservation check and Popen.
-        # Do not send the prompt after it has been withdrawn.
-        terminate_process_tree(proc.pid, wait_seconds=1.5)
-        with suppress(subprocess.TimeoutExpired, OSError):
-            proc.wait(timeout=2)
-        for stream in (proc.stdin, proc.stdout, stderr_fh):
-            if stream:
-                with suppress(OSError):
-                    stream.close()
-        with suppress(OSError):
-            stderr_file.unlink(missing_ok=True)
-            tmp_dir.rmdir()
-        return 1, {"status": active.status if active else "failed", "error": "Delegation stopped before dispatch."}
-
-    assert proc.stdin is not None
-    assert proc.stdout is not None
-
-    try:
-        proc.stdin.write(prompt)
-        proc.stdin.flush()
-        proc.stdin.close()
-    except OSError:
-        pass
-
-    line_queue: queue.Queue[str | None] = queue.Queue()
     early_sync_lock = threading.Lock()
     early_sync_started = False
     early_sync_thread: threading.Thread | None = None
@@ -873,7 +1102,7 @@ def _execute_delegation(
 
     def _trigger_early_desktop_sync(bound_session_id: str) -> None:
         nonlocal early_sync_started, early_sync_thread
-        if args.no_desktop_project_sync or not bound_session_id:
+        if early_sync_started or args.no_desktop_project_sync or not bound_session_id:
             return
         with early_sync_lock:
             if early_sync_started:
@@ -906,139 +1135,60 @@ def _execute_delegation(
         early_sync_thread = worker_thread
         worker_thread.start()
 
-    def _read_stdout_lines() -> None:
-        try:
-            assert proc.stdout is not None
-            for raw_line in proc.stdout:
-                line_queue.put(raw_line)
-        except OSError:
-            pass
-        finally:
-            line_queue.put(None)
-
-    reader = threading.Thread(target=_read_stdout_lines, name="codex-stdout-reader", daemon=True)
-    reader.start()
-
-    post_turn_grace = max(0.5, float(getattr(args, "post_turn_grace", DEFAULT_POST_TURN_GRACE_SECONDS)))
     hard_deadline = time.monotonic() + max(1, int(args.timeout))
-    last_msg_seen_mono: float | None = None
-    last_stdout_mono = time.monotonic()
-    forced_post_turn_exit = False
-    warning_note: str | None = (
-        "Concurrent reads and writes in this workspace." if not reserved_round and collision == "reader" else None
-    )
-    exit_code: int = 1
+    writer_deadline = min(hard_deadline, time.monotonic() + args.writer_wait)
+    retries = 0
+    retry_delay = 1.0
+    thread_changed = False
+    desktop = None
+    stderr_file = tmp_dir / "stderr.log"
+    while True:
+        attempt = _run_codex_attempt(
+            args=args, store=store, run_id=run_id, cmd=cmd, exec_cwd=exec_cwd,
+            prompt=prompt, last_msg_file=last_msg_file, hard_deadline=hard_deadline,
+            on_thread=_trigger_early_desktop_sync,
+        )
+        if not attempt.writer_busy or time.monotonic() >= writer_deadline:
+            break
 
-    try:
-        while True:
-            now = time.monotonic()
-            if now >= hard_deadline:
-                terminate_process_tree(proc.pid, wait_seconds=2.0)
-                try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    pass
-                exit_code = 124
-                state["error"] = f"Codex delegation timed out after {args.timeout}s."
-                break
-
-            if state["turn_finished_mono"] is not None:
-                if (now - state["turn_finished_mono"]) >= post_turn_grace:
-                    forced_post_turn_exit = True
-                    break
-            elif last_msg_file.is_file():
-                try:
-                    if last_msg_file.stat().st_size > 0:
-                        if last_msg_seen_mono is None:
-                            last_msg_seen_mono = now
-                        elif (now - last_msg_seen_mono) >= post_turn_grace and (now - last_stdout_mono) >= post_turn_grace:
-                            forced_post_turn_exit = True
-                            break
-                except OSError:
-                    pass
-
-            try:
-                raw_item = line_queue.get(timeout=0.25)
-            except queue.Empty:
-                if proc.poll() is not None and not reader.is_alive():
-                    break
-                continue
-
-            if raw_item is None:
-                break
-            last_stdout_mono = time.monotonic()
-            line = raw_item.strip()
-            if not line:
-                continue
-            try:
-                rec = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(rec, dict):
-                _parse_json_event(rec, state=state, store=store, run_id=run_id)
-                if state["session_id"] and not early_sync_started:
-                    _trigger_early_desktop_sync(state["session_id"])
-
-        if forced_post_turn_exit:
-            terminate_process_tree(proc.pid, wait_seconds=2.0)
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                pass
-            has_output_msg = bool(state["last_agent_message"]) or (
-                last_msg_file.is_file() and last_msg_file.stat().st_size > 0
+        # Keep one reservation, one prompt and one run ID throughout the wait.
+        store.update_round(run_id, waiting_for_writer=True)
+        if not retries and not args.web_search and not args.no_desktop_queue:
+            from server.desktop_queue import try_desktop
+            desktop = try_desktop(
+                store=store, sessions=sessions, existing=existing_rec, rnd=round_rec,
+                binary=codex_bin, snapshot=snapshot, deadline=hard_deadline,
             )
-            if (state["turn_completed"] or has_output_msg) and not state["turn_failed"] and not state["error"]:
-                exit_code = 0
-                warning_note = (
-                    "Codex CLI did not exit after completing the turn; lingering process tree was cleaned up automatically."
-                )
-            else:
-                exit_code = proc.returncode if proc.returncode is not None else 1
-        elif exit_code != 124:
-            remaining = max(1.0, min(post_turn_grace, hard_deadline - time.monotonic()))
-            try:
-                exit_code = proc.wait(timeout=remaining)
-            except subprocess.TimeoutExpired:
-                terminate_process_tree(proc.pid, wait_seconds=2.0)
-                try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    pass
-                has_output_msg = bool(state["last_agent_message"]) or (
-                    last_msg_file.is_file() and last_msg_file.stat().st_size > 0
-                )
-                if (state["turn_completed"] or has_output_msg) and not state["turn_failed"] and not state["error"]:
-                    exit_code = 0
-                    warning_note = (
-                        "Codex CLI closed stdout but did not exit in time; lingering process tree was cleaned up automatically."
-                    )
-                else:
-                    exit_code = 124
-                    state["error"] = f"Codex delegation timed out waiting for process exit."
-    except KeyboardInterrupt:
-        terminate_process_tree(proc.pid, wait_seconds=1.5)
-        exit_code = 130
-        state["error"] = "Delegation interrupted."
-    finally:
+            if desktop is not None:
+                break
+        wake = min(writer_deadline, time.monotonic() + retry_delay)
         try:
-            proc.stdout.close()
+            if not _wait_for_writer(store, args.session_id, run_id, wake) or time.monotonic() >= writer_deadline:
+                break
+            thread_changed = sessions.resume_snapshot(args.session_id) != snapshot
         except OSError:
-            pass
-        try:
-            stderr_fh.close()
-        except OSError:
-            pass
+            # The rollout can be replaced or archived while another client owns it.
+            thread_changed = True
+        except KeyboardInterrupt:
+            store.update_round(run_id, status="cancelled", ended=True, error_summary="已取消等待原会话。")
+            break
+        if thread_changed or time.monotonic() >= writer_deadline:
+            break
+        retries += 1
+        retry_delay = min(retry_delay * 2, 5.0)
 
-    stderr_text = ""
-    raw_err = ""
-    try:
-        if stderr_file.is_file():
-            raw_err = decode_output(stderr_file.read_bytes()).strip()
-            stderr_text = raw_err[-4000:] if len(raw_err) > 4000 else raw_err
-    except OSError:
-        pass
-
+    state, exit_code, stderr_text = attempt.state, attempt.exit_code, attempt.stderr
+    warning_note = attempt.warning
+    if desktop:
+        state["last_agent_message"] = desktop.message
+        state["command_count"] = desktop.commands
+        state["error"] = desktop.error
+        exit_code = 1 if desktop.code else 0
+        if desktop.turn_id:
+            model, reasoning_effort = desktop.model, desktop.effort
+        warning_note = desktop.warning
+    if not warning_note and not reserved_round and collision == "reader":
+        warning_note = "Concurrent reads and writes in this workspace."
     duration_ms = int((time.perf_counter() - start_mono) * 1000)
 
     final_msg = state["last_agent_message"]
@@ -1074,7 +1224,7 @@ def _execute_delegation(
     if effort_warning:
         warning_note = f"{warning_note} {effort_warning}".strip() if warning_note else effort_warning
     bound_sid = state["session_id"]
-    if bound_sid and not args.no_desktop_project_sync:
+    if bound_sid and not args.no_desktop_project_sync and not attempt.writer_busy:
         need_title = ((not args.session_id and round_rec.round_index == 1) or args.title) and not (
             title_sync_info and (title_sync_info.get("via_rpc") or title_sync_info.get("synced"))
         )
@@ -1092,7 +1242,7 @@ def _execute_delegation(
                 codex_bin=codex_bin,
                 allow_create=True,
                 use_rpc=not args.codex_bin,
-                promote_source=proc.poll() is not None,
+                promote_source=attempt.exited,
                 sync_sqlite=final_sync_sqlite,
                 thread_title=agy_title if need_title else None,
             )
@@ -1111,13 +1261,24 @@ def _execute_delegation(
     if was_cancelled:
         final_status = latest_rnd.status
         error_summary = latest_rnd.error_summary or "Cancelled by user."
+    elif desktop and desktop.code:
+        if desktop.code == "desktop_profile_mismatch" and not desktop.receipt and not desktop.turn_id:
+            # Like --confirm-if-needed, a handled confirmation exits cleanly.
+            # Only "completed" represents a finished review.
+            final_status = "awaiting_confirmation"
+            exit_code = 0
+        else:
+            final_status = "desktop_pending" if desktop.code == "desktop_pending" else "failed"
+        error_code, error_summary = desktop.code, desktop.error
     elif exit_code == 0 and not state["error"]:
         final_status = "completed"
         error_summary = None
     else:
         final_status = "failed"
-        errors = ((state["error"] or "").casefold(), raw_err.casefold())
-        if args.session_id and any(marker in error for error in errors for marker in THREAD_WRITER_CONFLICT_MARKERS):
+        if thread_changed:
+            error_code = "thread_changed"
+            error_summary = THREAD_CHANGED_SUMMARY
+        elif attempt.writer_busy:
             error_code = "thread_writer_busy"
             error_summary = THREAD_WRITER_BUSY_SUMMARY
         else:
@@ -1130,7 +1291,7 @@ def _execute_delegation(
 
     full_output_path = _write_full_output(store.outputs_dir, run_id, cleaned_final) if cleaned_final else None
 
-    store.update_round(
+    saved = store.update_round(
         run_id,
         status=None if was_cancelled else final_status,
         exit_code=exit_code,
@@ -1142,8 +1303,10 @@ def _execute_delegation(
         final_message=clipped_final,
         error_summary=None if was_cancelled else error_summary,
         error_code=error_code,
+        desktop_model=desktop.model if desktop else None,
+        desktop_reasoning_effort=desktop.effort if desktop else None,
         full_output_path=full_output_path,
-        ended=not was_cancelled,
+        ended=not was_cancelled and final_status != "desktop_pending",
     )
 
     summary = {
@@ -1176,8 +1339,28 @@ def _execute_delegation(
         "warning": warning_note,
         "error": error_summary,
     }
+    if args.session_id:
+        summary["writer_retries"] = retries
+        summary["dispatch"] = "exec_resume"
+    if desktop:
+        summary.update(
+            dispatch="desktop_queue" if desktop.receipt else "desktop_preflight",
+            desktop_model=desktop.model, desktop_reasoning_effort=desktop.effort,
+            requested_model=choice.model, requested_reasoning_effort=choice.effort,
+            turn_id=desktop.turn_id,
+            queued_submission_id=desktop.receipt.submission_id if desktop.receipt else None,
+        )
     if error_code:
         summary["error_code"] = error_code
+    if final_status == "awaiting_confirmation":
+        rnd = next((r for r in saved.rounds if r.run_id == run_id), None) if saved else None
+        if not rnd or rnd.status != final_status:
+            # The final write is serialized against cancellation. Never
+            # suggest resubmission if the unsent draft could not be verified.
+            return 1, {"status": rnd.status if rnd else "failed", "run_id": run_id,
+                       "session_id": bound_sid, "error": (rnd and rnd.error_summary) or THREAD_CHANGED_SUMMARY}
+        summary.update(rnd.confirmation_fields())
+        return 0, summary
     return (0 if final_status == "completed" else 1), summary
 
 
@@ -1270,6 +1453,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--delete-prompt-file", action="store_true", help="Delete --prompt-file after reading it")
     parser.add_argument("--data-dir", default=None, help="Override Codex Review plugin data directory")
     parser.add_argument("--codex-bin", default=None, help="Override path to codex executable")
+    parser.add_argument("--no-desktop-queue", action="store_true",
+                        help="Use only normal exec resume and bounded writer retries for this request.")
+    parser.add_argument("--ack-desktop-removed", metavar="RUN_ID",
+                        help="After checking Desktop, acknowledge a manually removed, unconfirmed queue entry.")
+    parser.add_argument(
+        "--writer-wait", type=float, default=DEFAULT_WRITER_WAIT_SECONDS, metavar="SECONDS",
+        help="Wait up to 60 seconds for a busy thread on resume (0 disables automatic retries).",
+    )
     parser.add_argument("--timeout", type=int, default=1800, help="Timeout in seconds (default: 1800)")
     parser.add_argument(
         "--post-turn-grace",
@@ -1294,6 +1485,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--dry-run", action="store_true", help="Print resolved invocation plan without executing Codex")
     args = parser.parse_args(argv)
+    if not 0 <= args.writer_wait <= DEFAULT_WRITER_WAIT_SECONDS:
+        parser.error("--writer-wait must be between 0 and 60 seconds")
     if args.run_id and args.dry_run:
         parser.error("--run-id requires an executing delegation")
     if args.delete_prompt_file and not args.prompt_file:
@@ -1312,7 +1505,7 @@ def main(argv: list[str] | None = None) -> None:
             sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     args = parse_args(argv)
     code, summary = run_delegation(args)
-    if summary.get("status") == "needs_confirmation":
+    if summary.get("status") in ("needs_confirmation", "awaiting_confirmation"):
         print(json.dumps(summary, ensure_ascii=False, separators=(",", ":")))
     else:
         print(json.dumps(summary, ensure_ascii=False, indent=2))

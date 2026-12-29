@@ -62,18 +62,19 @@ def default_codex_home() -> Path:
     return Path.home() / ".codex"
 
 
-def _map_delegation_status(status: str) -> SessionStatus:
+def _map_delegation_status(rnd: DelegationRoundRecord) -> SessionStatus:
+    status = rnd.result_status
     if status in BUSY_STATES:
         return "running"
-    if status == "completed":
-        return "completed"
+    if status in ("completed", "awaiting_confirmation"):
+        return status
     if status in ("cancelled", "failed"):
         return "aborted"
     return "idle"
 
 
 def _round_to_synthetic_turn(rnd: DelegationRoundRecord, round_index: int) -> TurnDetail:
-    status: TurnStatus = _map_delegation_status(rnd.status)
+    status: TurnStatus = _map_delegation_status(rnd)
     messages: list[AssistantBlock] = []
     if rnd.final_message:
         messages.append(
@@ -108,6 +109,9 @@ def _round_to_synthetic_turn(rnd: DelegationRoundRecord, round_index: int) -> Tu
         changed_file_count=len(files),
         error_reason=rnd.error_summary,
         error_code=rnd.error_code,
+        desktop_model=rnd.desktop_model,
+        desktop_reasoning_effort=rnd.desktop_reasoning_effort,
+        desktop_warning=rnd.desktop_warning,
         full_output_path=rnd.full_output_path,
     )
 
@@ -117,7 +121,8 @@ def _revision(rec: DelegationSessionRecord | None) -> str:
     if not rec or not rec.rounds:
         return rec.updated_at if rec else ""
     latest = rec.rounds[-1]
-    return f"{rec.updated_at}:{rec.session_id}:{latest.run_id}:{latest.turn_id}:{latest.status}:{latest.pid}:{latest.child_pid}:{rec.archived}"
+    queue = (latest.desktop.submission_id or "sending") if latest.desktop else ""
+    return f"{rec.updated_at}:{rec.session_id}:{latest.run_id}:{latest.turn_id}:{latest.status}:{latest.pid}:{latest.child_pid}:{latest.waiting_for_writer}:{queue}:{rec.archived}"
 
 
 def _activity(rec: DelegationSessionRecord, observed: str | None = None) -> str:
@@ -125,7 +130,13 @@ def _activity(rec: DelegationSessionRecord, observed: str | None = None) -> str:
         return "unknown"
     latest = rec.rounds[-1]
     if latest.status != "running":
-        return latest.status
+        return latest.result_status
+    if latest.desktop:
+        if latest.turn_id:
+            return "desktop_running"
+        return "desktop_queued" if latest.desktop.submission_id else "desktop_sending"
+    if latest.waiting_for_writer:
+        return "writer_wait"
     if not latest.pid and not latest.child_pid:
         return "queued"
     if not latest.child_pid or not rec.session_id:
@@ -160,7 +171,7 @@ def _synthetic_summary_from_delegation(rec: DelegationSessionRecord) -> SessionS
         activity=_activity(rec),
         task_started_at=latest.started_at if latest else None,
         originator="Codex Review",
-        status=_map_delegation_status(latest.status) if latest else "idle",
+        status=_map_delegation_status(latest) if latest else "idle",
         round_count=len(rec.rounds),
         command_count=sum(r.command_count for r in rec.rounds),
         changed_file_count=len(unique_files),
@@ -226,14 +237,18 @@ def _merge_turns_with_delegation(
     available_indices = [i for i in range(len(merged)) if i not in matched_turn_indices]
     pending_rounds: list[DelegationRoundRecord] = []
     for rnd in unmatched_rounds:
+        if (rnd.waiting_for_writer or rnd.desktop or (rnd.error_code or "").startswith("desktop_")
+                or rnd.error_code in ("thread_writer_busy", "thread_changed")):
+            # A rejected resume has no native turn. Do not consume another client's turn.
+            pending_rounds.append(rnd)
+            continue
         idx = next(iter(available_indices), None)
         if rnd.source_model == "Codex Review":
             # A follow-up in a direct Codex session can have earlier, unmatched turns.
             # Rollout timestamps can be rounded to whole seconds.
             idx = next((
                 i for i in available_indices
-                if rnd.error_code != "thread_writer_busy"
-                and merged[i].started_at
+                if merged[i].started_at
                 and merged[i].started_at[:19] >= rnd.started_at[:19]
                 and merged[i].prompt.strip() == rnd.prompt.strip()
             ), None)
@@ -243,9 +258,12 @@ def _merge_turns_with_delegation(
         available_indices.remove(idx)
         merged[idx] = _apply_round_to_turn(merged[idx], rnd)
 
-    # Pass 3: append rounds without a matching rollout turn, including failed attempts.
+    # Keep rejected attempts before the next matched Review round. Otherwise
+    # a failed draft masks the newest Desktop answer at the bottom of the panel.
     for rnd in pending_rounds:
-        merged.append(_round_to_synthetic_turn(rnd, len(merged) + 1))
+        pos = next((i for i, turn in enumerate(merged)
+                    if turn.delegation_round and turn.delegation_round > rnd.round_index), len(merged))
+        merged.insert(pos, _round_to_synthetic_turn(rnd, pos + 1))
 
     return [
         turn if turn.round_index == index else turn.model_copy(update={"round_index": index})
@@ -263,6 +281,9 @@ def _apply_round_to_turn(turn: TurnDetail, rnd: DelegationRoundRecord) -> TurnDe
         "workspace_changes": rnd.workspace_changes,
         "preexisting_changes": rnd.preexisting_changes,
         "error_code": rnd.error_code,
+        "desktop_model": rnd.desktop_model,
+        "desktop_reasoning_effort": rnd.desktop_reasoning_effort,
+        "desktop_warning": rnd.desktop_warning,
     }
     if rnd.full_output_path:
         updates["full_output_path"] = rnd.full_output_path
@@ -282,8 +303,8 @@ def _apply_round_to_turn(turn: TurnDetail, rnd: DelegationRoundRecord) -> TurnDe
     elif rnd.status == "cancelled" and turn.status != "aborted":
         updates["status"] = "aborted"
         updates["error_reason"] = rnd.error_summary or "Cancelled by user."
-    elif rnd.status == "failed":
-        updates["status"] = "aborted"
+    elif rnd.status in ("failed", "awaiting_confirmation"):
+        updates["status"] = _map_delegation_status(rnd)
         updates["error_reason"] = rnd.error_summary or turn.error_reason
     return turn.model_copy(update=updates)
 
@@ -340,10 +361,8 @@ def _merge_summary_with_delegation(
     elif summary.status == "running" or summary.activity in ("waiting", "unknown"):
         updates["activity"] = summary.activity
         updates["task_started_at"] = summary.task_started_at
-    elif current and latest.status in ("failed", "cancelled"):
-        updates["status"] = "aborted"
-    elif current and latest.status == "completed":
-        updates["status"] = "completed"
+    elif current:
+        updates["status"] = _map_delegation_status(latest)
     if rec.updated_at and (not summary.updated_at or rec.updated_at > summary.updated_at):
         updates["updated_at"] = rec.updated_at
     if merged_turns is not None:
@@ -865,7 +884,7 @@ class SessionStore:
             for summary in active:
                 if selected is not None and summary.session_id not in selected:
                     continue
-                if (summary.archived or summary.status == "running" or summary.active_run_id
+                if (summary.archived or summary.status in ("running", "awaiting_confirmation") or summary.active_run_id
                         or summary.activity in ("waiting", "unknown")):
                     continue
                 if summary.changed_file_count > 0 or summary.command_count > 0:
@@ -873,7 +892,7 @@ class SessionStore:
                 detail, _ = self._get_session_detail(summary.session_id, now_ts=None, indexed=True)
                 if detail is None:
                     continue
-                if (detail.summary.status == "running" or detail.summary.active_run_id
+                if (detail.summary.status in ("running", "awaiting_confirmation") or detail.summary.active_run_id
                         or detail.summary.activity in ("waiting", "unknown") or detail.cursor != detail.file_size):
                     continue
                 if detail.total_changed_files > 0 or detail.total_commands > 0:
@@ -999,13 +1018,17 @@ class SessionStore:
         path = self._path_by_session_id.get(session_id)
         return path, bool(path and self._is_in_archived_dir(path))
 
-    def matches_snapshot(self, sid: str, snapshot: str) -> bool:
+    def resume_snapshot(self, sid: str) -> str | None:
+        """Capture the current rollout version without loading the conversation into Codex."""
         with self._cache_lock:
             path, archived = self._resolve_session_path(sid)
             if path is None or archived:
-                return False
+                return None
             stat = path.stat()
-            return json.dumps([str(path), stat.st_mtime_ns, stat.st_size]) == snapshot
+            return json.dumps([str(path), stat.st_mtime_ns, stat.st_size])
+
+    def matches_snapshot(self, sid: str, snapshot: str) -> bool:
+        return self.resume_snapshot(sid) == snapshot
 
     def _timeline_revision(self, path: Path, sid: str, meta: str, now_ts: float | None) -> str:
         # Offset alone cannot distinguish two files of identical size.

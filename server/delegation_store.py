@@ -16,7 +16,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from server.execution import process_identity, serialize_record
-from server.models import BUSY_STATES
+from server.models import BUSY_STATES, DesktopReceipt
 from server.command_output import decode_output
 from server.models import (
     DelegationRoundRecord,
@@ -26,17 +26,39 @@ from server.models import (
 )
 
 FOLLOWUP_STARTUP_GRACE_SECONDS = 10
+CLI_RUNTIME_FILENAME = "runtime-cli.json"
 
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def runtime_pointer_path() -> Path:
+def _is_cli_data_dir(directory: Path) -> bool:
+    # Match the host's PLUGIN_DATA layout, not arbitrary "cli" substrings in a user path.
+    return (
+        directory.parent.name.casefold() == "plugin_data"
+        and directory.parent.parent.name.casefold() == "antigravity-cli"
+    )
+
+
+def runtime_pointer_path(data_dir: Path | None = None) -> Path:
+    """Keep the original runtime.json stable for Desktop and older Gemini skills."""
+    filename = CLI_RUNTIME_FILENAME if data_dir and _is_cli_data_dir(data_dir) else "runtime.json"
     local_app = os.environ.get("LOCALAPPDATA")
     if local_app:
-        return Path(local_app) / "antigravity-codex-review" / "runtime.json"
-    return Path.home() / ".antigravity-codex-review" / "runtime.json"
+        return Path(local_app) / "antigravity-codex-review" / filename
+    return Path.home() / ".antigravity-codex-review" / filename
+
+
+def _pointer_data_dir(pointer: Path) -> Path | None:
+    try:
+        payload = json.loads(pointer.read_text(encoding="utf-8"))
+        directory = payload.get("data_dir") if isinstance(payload, dict) else None
+        if isinstance(directory, str) and directory.strip():
+            return Path(directory).expanduser().resolve()
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return None
 
 
 def resolve_data_dir(explicit: Path | str | None = None) -> Path:
@@ -47,16 +69,19 @@ def resolve_data_dir(explicit: Path | str | None = None) -> Path:
     if env_dir:
         return Path(env_dir).expanduser().resolve()
 
-    ptr = runtime_pointer_path()
-    if ptr.is_file():
-        try:
-            data = json.loads(ptr.read_text(encoding="utf-8"))
-            if isinstance(data, dict) and isinstance(data.get("data_dir"), str) and data["data_dir"].strip():
-                return Path(data["data_dir"]).expanduser().resolve()
-        except (OSError, RuntimeError, ValueError):
-            pass
-
-    return runtime_pointer_path().parent / "data"
+    pointer = runtime_pointer_path()
+    directory = _pointer_data_dir(pointer) or _pointer_data_dir(pointer.with_name(CLI_RUNTIME_FILENAME))
+    if directory is None:
+        # A direct script invocation may precede the first MCP startup after an upgrade.
+        desktop = Path.home() / ".gemini" / "antigravity" / "plugin_data" / "antigravity-codex-review"
+        return desktop.resolve() if (desktop / "settings.json").is_file() else pointer.parent / "data"
+    if _is_cli_data_dir(directory):
+        # Before host isolation, a CLI launch could replace the desktop pointer.
+        # Recover the matching panel in the same profile, leaving CLI-only installs intact.
+        desktop = directory.parents[2] / "antigravity" / "plugin_data" / directory.name
+        if (desktop / "settings.json").is_file():
+            return desktop.resolve()
+    return directory
 
 
 def run_git(cwd: Path, args: list[str], *, timeout: int = 30) -> subprocess.CompletedProcess[str]:
@@ -281,6 +306,9 @@ class DelegationStore:
         dead_run_ids: list[str] = []
         for rnd in record.rounds:
             if rnd.status in BUSY_STATES:
+                if rnd.status == "desktop_pending":
+                    from server.desktop_queue import reconcile
+                    return reconcile(self, record, rnd)
                 if rnd.pid is None and rnd.child_pid is None:
                     # App runs are visible before the wrapper has registered its PID.
                     with suppress(ValueError):
@@ -315,6 +343,13 @@ class DelegationStore:
         for rnd in fresh.rounds:
             if rnd.run_id in dead_set and rnd.status in BUSY_STATES:
                 if is_process_alive(rnd.child_pid) or is_process_alive(rnd.pid):
+                    continue
+                if rnd.desktop:
+                    from server.desktop_queue import PENDING
+                    rnd.status = "desktop_pending"
+                    rnd.error_summary = PENDING
+                    rnd.error_code = "desktop_pending"
+                    changed = True
                     continue
                 rnd.status = "failed" if rnd.status == "running" else "cancelled"
                 rnd.ended_at = rnd.ended_at or utc_now_iso()
@@ -502,6 +537,11 @@ class DelegationStore:
         *,
         pid: int | None = None,
         child_pid: int | None = None,
+        waiting_for_writer: bool | None = None,
+        desktop: DesktopReceipt | None = None,
+        desktop_model: str | None = None,
+        desktop_reasoning_effort: str | None = None,
+        desktop_warning: str | None = None,
         model: str | None = None,
         reasoning_effort: str | None = None,
         worktree_path: str | None = None,
@@ -528,6 +568,26 @@ class DelegationStore:
         if target_round is None:
             return None
 
+        if status == "awaiting_confirmation" and (
+            target_round.status != "running" or target_round.desktop or target_round.turn_id
+        ):
+            # Cancellation or a durable submission wins over a late preflight.
+            return rec
+
+        # Claim the handoff under the same record lock as cancellation. Once
+        # claimed, stopping the wrapper cannot cancel a durable Desktop input.
+        if desktop is not None:
+            if target_round.status != "running":
+                return rec
+            target_round.desktop = desktop
+            target_round.waiting_for_writer = False
+            target_round.child_pid = target_round.child_identity = None
+        if target_round.desktop and status in ("cancelling", "stop_failed", "cancelled"):
+            return rec
+        if desktop_warning is not None:
+            target_round.desktop_warning = desktop_warning
+        if target_round.status == "desktop_pending" and status in ("completed", "failed"):
+            target_round.error_summary = target_round.error_code = None
         if target_round.status in ("cancelling", "stop_failed", "cancelled") and status in ("completed", "failed"):
             status, ended, error_summary = None, False, None
         if status in ("cancelling", "stop_failed") and target_round.status not in BUSY_STATES:
@@ -542,6 +602,11 @@ class DelegationStore:
         if child_pid is not None:
             target_round.child_identity = process_identity(child_pid)
             target_round.child_pid = child_pid
+        if waiting_for_writer is not None and target_round.status == "running":
+            target_round.waiting_for_writer = waiting_for_writer
+            if waiting_for_writer:
+                # Only the wrapper remains alive between rejected resume attempts.
+                target_round.child_pid = target_round.child_identity = None
         if model is not None:
             target_round.model = model
         if reasoning_effort is not None:
@@ -568,12 +633,18 @@ class DelegationStore:
             target_round.error_summary = error_summary
         if error_code is not None:
             target_round.error_code = error_code
+        if error_code == "desktop_profile_mismatch" and target_round.result_status == "awaiting_confirmation":
+            # A rejected preflight has no DesktopReceipt. Keep the observed
+            # settings with the draft even if either side changes later.
+            target_round.desktop_model = desktop_model
+            target_round.desktop_reasoning_effort = desktop_reasoning_effort
         if stderr_log_path is not None:
             target_round.stderr_log_path = stderr_log_path
         if full_output_path is not None:
             target_round.full_output_path = full_output_path
         if ended:
             target_round.ended_at = utc_now_iso()
+            target_round.waiting_for_writer = False
 
         return self._save(rec)
 

@@ -35,6 +35,7 @@ import type {
 import { resolveLocale, t, type Locale } from './i18n';
 import { mcpBridge } from './mcp';
 import { TurnView } from './components/TurnView';
+import { ProfileNotice } from './components/ProfileNotice';
 import { OverviewTab } from './components/OverviewTab';
 import { DiffModal } from './components/DiffModal';
 import { CleanupModal, DoctorModal, SettingsModal } from './components/SettingsModal';
@@ -134,7 +135,7 @@ export function App() {
 
   // Filters
   const [query, setQuery] = useState('');
-  const [filterMode, setFilterMode] = useState<'all' | 'running' | 'archived' | 'completed' | 'aborted' | 'failed'>('all');
+  const [filterMode, setFilterMode] = useState<'all' | 'running' | 'awaiting_confirmation' | 'archived' | 'completed' | 'aborted' | 'failed'>('all');
   const [prefs,setPrefs]=useState(projectPrefs);
   const [source,setSource]=useState('');
   const [bodySearch,setBodySearch]=useState(false);
@@ -718,6 +719,10 @@ export function App() {
     effortsFor(availableModels, slug).filter(value => value !== 'auto');
 
   const last=detail?.turns.at(-1);
+  const confirmation = detail?.summary.status === 'awaiting_confirmation' && last?.status === 'awaiting_confirmation'
+    ? last : undefined;
+  const noticeSession = notices[0] && (detail?.summary.session_id === notices[0]
+    ? detail.summary : sessions.find(s => s.session_id === notices[0]));
   const lastModel=last?.model || detail?.summary.model || '';
   const inherits=selectedModel==='@last' && !!lastModel && availableModels.some(m=>m.slug===lastModel);
   const sendModel=selectedModel==='@last'?(inherits?lastModel:''):selectedModel;
@@ -736,6 +741,17 @@ export function App() {
   const conflict = pending.conflict || record.conflict;
   const blocked = !!pendingText || conflict || reviewNeeded || needsSnapshot.current || projectMismatch ||
     !detailMatchesSelected || sending || isSelectedRunning || !prompt.trim();
+
+  async function restoreReviewPrompt(turn: TurnDetail) {
+    const sid = selectedIdRef.current;
+    if (!sid) return;
+    try {
+      const full = turn.preview_only ? await expandTurn(turn) : turn;
+      if (selectedIdRef.current !== sid || sendingRef.current || !record.check() || !pending.check() ||
+          draft(sid).get().text || draft(sid, true).get().text) return;
+      record.save({...draftContext(), text:full.prompt, savedAt:Date.now(), requestId:undefined});
+    } catch (err) { showToast(String(err)); }
+  }
 
   const handleSendFollowup = async () => {
     if (blocked || !detail || sendingRef.current || !record.check() || !pending.check()) return;
@@ -1100,7 +1116,9 @@ export function App() {
 
       {notices.length > 0 && <div class="review-notice" role="status">
         <button class="btn-ghost truncate" onClick={() => locate(notices[0])}>
-          {zh ? '任务已结束' : 'Task finished'} · {noticeTitle(notices[0])}
+          {noticeSession && noticeSession.status === 'awaiting_confirmation'
+            ? activity(noticeSession, Date.now(), locale)
+            : zh ? '任务已结束' : 'Task finished'} · {noticeTitle(notices[0])}
         </button>
         {notices.length > 1 && <small>+{notices.length - 1}</small>}
         <button class="btn-ghost" aria-label={t(locale,'close')} onClick={() => dismiss(notices[0])}>×</button>
@@ -1173,8 +1191,8 @@ export function App() {
                   <option value="mixed">{t(locale,'mixed')}</option><option value="unknown">?</option>
                 </select>
                 <select class="select-sm" aria-label={t(locale,'status')} value={filterMode} onChange={e=>setFilterMode(e.currentTarget.value as typeof filterMode)}>
-                  {(['all','running','completed','aborted','failed','archived'] as const).map((mode,i)=>
-                    <option value={mode}>{(locale.startsWith('zh')?['全部状态','运行中','已完成','已中断','异常','已归档']:['All states','Running','Done','Aborted','Failed','Archived'])[i]}</option>)}
+                  {(['all','running','awaiting_confirmation','completed','aborted','failed','archived'] as const).map((mode,i)=>
+                    <option value={mode}>{(zh?['全部状态','运行中','等待确认','已完成','已中断','异常','已归档']:['All states','Running','Awaiting confirmation','Done','Aborted','Failed','Archived'])[i]}</option>)}
                 </select>
                 <label class="small" title="project:… model:… after:YYYY-MM-DD before:YYYY-MM-DD file:…"><input type="checkbox" checked={bodySearch} onChange={e=>setBodySearch(e.currentTarget.checked)}/>{t(locale,'body')}</label>
               </div>
@@ -1288,12 +1306,12 @@ export function App() {
                         )}
                       </div>
                       <div class="dh-meta muted small">
-                        <span>{activity(detail.summary,Date.now(),locale)}</span>
+                        <span class={confirmation ? 'confirmation-label' : ''}>{activity(detail.summary,Date.now(),locale)}</span>
                         <span>{fmtRelTime(detail.summary.updated_at,locale)}</span>
-                        {detail.summary.task_started_at && <span>{t(locale,'startedLabel')} {new Date(detail.summary.task_started_at).toLocaleString()}</span>}
+                        {!confirmation && detail.summary.task_started_at && <span>{t(locale,'startedLabel')} {new Date(detail.summary.task_started_at).toLocaleString()}</span>}
                         <span class="mono truncate">{detail.summary.project_name}</span>
                         {detail.summary.git_branch && <span class="mono">@{detail.summary.git_branch}</span>}
-                        {detail.summary.model && <span class="mono">{detail.summary.model}</span>}
+                        {!confirmation && detail.summary.model && <span class="mono">{detail.summary.model}</span>}
                         {detail.summary.total_tokens > 0 && (
                           <span class="mono tabular">{fmtTokens(detail.summary.total_tokens)} tok</span>
                         )}
@@ -1323,7 +1341,7 @@ export function App() {
                         <button
                           type="button"
                           class="btn-danger btn-xs"
-                          disabled={!detailMatchesSelected || !detail.summary.active_run_id || detail.summary.activity === 'cancelling'}
+                          disabled={!detailMatchesSelected || !detail.summary.active_run_id || detail.summary.activity === 'cancelling' || detail.summary.activity?.startsWith('desktop_')}
                           onClick={handleCancelRun}
                         >
                           <IconStop /> {detail.summary.activity === 'stop_failed' ? (zh ? '重试取消' : 'Retry stop') : detail.summary.active_run_id ? t(locale, 'cancelRun') : (zh ? '外部任务' : 'External task')}
@@ -1378,7 +1396,9 @@ export function App() {
                     }}>{t(locale,'folder')}</button>}
                     <button class="btn-ghost btn-xs" onClick={()=>loadDetail(detail.summary.session_id,true,true)}>{t(locale,'rebuild')}</button>
                   </details>
-                  <ResultSummary locale={locale} detail={detail} copy={copyText} />
+                  {confirmation
+                    ? <div class="result-summary" role="status"><ProfileNotice key={confirmation.turn_id} turn={confirmation} locale={locale} current /></div>
+                    : <ResultSummary locale={locale} detail={detail} copy={copyText} />}
                   {/* Open Reading Turns Stream */}
                   <div class="reading-bar">
                     {matches.nav}
@@ -1410,6 +1430,7 @@ export function App() {
                         <TurnView
                           key={turn.turn_id+":"+foldEpoch}
                           turn={turn}
+                          profileShownAbove={confirmation?.turn_id === turn.turn_id}
                           onExpand={()=>expandTurn(turn)}
                           locale={locale}
                           baseDir={
@@ -1464,6 +1485,24 @@ export function App() {
                         fallback={selectedModel==='@last'&&!inherits} effort={sendDepth} inheritedEffort={selectedEffort==='@last' && sendDepth !== 'auto'} mode={mode}/>
                       <DraftNotice locale={locale} record={record}/>
                       <DraftNotice locale={locale} record={pending}/>
+                      {detail.summary.activity === 'writer_wait' && <div class="sync-banner" role="status">
+                        {zh ? '等待会话释放，将在原会话自动重试。无需关闭面板或重复发送。'
+                          : 'Waiting to resume this conversation. Keep the panel open. No need to send again.'}
+                      </div>}
+                      {detail.summary.activity?.startsWith('desktop_') && <div class="sync-banner" role="status">
+                        {zh ? '复审由 Codex 桌面端处理。请勿重发，移除排队消息或停止任务请到桌面原会话。'
+                          : 'Check the original conversation in Codex Desktop to remove or stop this review. Do not resend.'}
+                      </div>}
+                      {last?.prompt && ['thread_writer_busy','thread_changed','desktop_profile_mismatch','desktop_unverified','desktop_withdrawn'].includes(last.error_code || '') &&
+                        !isSelectedRunning && !sending && !prompt && !pendingText && !conflict && detailMatchesSelected &&
+                        <div class="sync-banner">
+                          <span>{confirmation
+                            ? (zh ? '恢复草稿后需手动发送' : 'Restoring the draft does not send it')
+                            : (zh ? '请核对最新消息后再继续' : 'Check recent messages before resuming')}</span>
+                          <button class="btn-ghost" onClick={() => void restoreReviewPrompt(last)}>
+                            {zh ? '恢复原会话草稿' : 'Restore follow-up draft'}
+                          </button>
+                        </div>}
                       {busyWorkspace && busyWorkspace === executionDir &&
                         <WorkspaceReminder workspace={busyWorkspace} locale={locale}/>}
                       {reviewNeeded && <div class="sync-banner">{t(locale,'newer')}{newRounds > 0 && (zh ? ` · 新增 ${newRounds} 轮` : ` · ${newRounds} new turn(s)`)} <button class="btn-ghost" disabled={conflict} onClick={()=>record.save({...record.data,...draftContext()})}>{t(locale,'reviewed')}</button></div>}

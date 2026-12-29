@@ -3,6 +3,7 @@ import { t, type Locale } from '../i18n';
 import { extractReviewFindings, renderMarkdown } from '../markdown';
 import { mcpBridge } from '../mcp';
 import type {TurnDetail} from '../types';
+import { ProfileNotice } from './ProfileNotice';
 import {IconChevron,IconCopy,IconFile,IconPlus,IconSpark,IconTerminal} from './Icons';
 
 function MarkdownBlock({ text }: { text: string }) {
@@ -13,6 +14,7 @@ function MarkdownBlock({ text }: { text: string }) {
 interface TurnViewProps {
   onExpand:()=>Promise<TurnDetail>;
   turn: TurnDetail;
+  profileShownAbove?: boolean;
   locale: Locale;
   baseDir: string;
   onOpenFile: (path: string) => void;
@@ -22,7 +24,7 @@ interface TurnViewProps {
 }
 
 export function TurnView({
-  turn,onExpand,
+  turn,onExpand,profileShownAbove,
   locale,
   baseDir,
   onOpenFile,
@@ -35,6 +37,7 @@ export function TurnView({
   const [fetchError,setFetchError]=useState('');
   const [showCommands, setShowCommands] = useState(false);
   const [showCommentary, setShowCommentary] = useState(false);
+  const mismatch = turn.status === 'awaiting_confirmation';
 
   // Separate progress commentary from final review answer (fixes M12)
   const nonEmpty = turn.assistant_messages.filter((m) => m.text.trim());
@@ -62,9 +65,10 @@ export function TurnView({
         <span class="turn-badge">{t(locale, 'round', { n: turn.round_index })}</span>
         <span class={`dot dot-${turn.status}`} />
         {turn.compacted && <span class="muted small">{locale.startsWith('zh') ? '上下文已压缩' : 'Context compacted'}</span>}
-        {turn.model && <span class="muted mono small">{turn.model}</span>}
-        {turn.effort && <span class="muted small">· {turn.effort}</span>}
-        {turn.duration_ms ? (
+        {mismatch && <span class="confirmation-label small">{locale.startsWith('zh') ? '等待确认 · 未入队' : 'Awaiting confirmation · Not queued'}</span>}
+        {!mismatch && turn.model && <span class="muted mono small">{turn.model}</span>}
+        {!mismatch && turn.effort && <span class="muted small">· {turn.effort}</span>}
+        {!mismatch && turn.duration_ms ? (
           <span class="muted small tabular">· {(turn.duration_ms / 1000).toFixed(1)}s</span>
         ) : null}
         {findings.total > 0 && (
@@ -144,7 +148,10 @@ export function TurnView({
         </div>
       )}
 
-      {turn.error_reason && <div class="error-banner">{turn.error_reason}</div>}
+      {turn.desktop_warning && <div class="error-banner" role="alert">{turn.desktop_warning}</div>}
+      {mismatch
+        ? !profileShownAbove && <ProfileNotice turn={turn} locale={locale} />
+        : turn.error_reason && <div class="error-banner">{turn.error_reason}</div>}
 
       <div class="assistant-prose">
         {displayBlocks.map((blk) => (

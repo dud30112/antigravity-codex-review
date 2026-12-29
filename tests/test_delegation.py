@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import shutil
@@ -15,7 +16,8 @@ from server import delegate_cli
 from server.codex_desktop import write_cached_codex_quota
 from server.codex_locator import CodexBinaryNotFoundError, locate_codex_binary
 from server.delegate_cli import parse_args, run_delegation
-from server.delegation_store import DelegationStore
+from server.delegation_store import DelegationStore, resolve_data_dir, runtime_pointer_path
+from server.main import create_server
 from server.routing_policy import save_settings
 from server.session_store import SessionStore
 
@@ -106,6 +108,93 @@ def test_codex_locator_explicit_and_env(tmp_path: Path, monkeypatch: pytest.Monk
 
     with pytest.raises(CodexBinaryNotFoundError):
         locate_codex_binary(tmp_path / "missing-codex.exe")
+
+
+@pytest.fixture
+def host_dirs(tmp_path, monkeypatch):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / ".codex"))
+    monkeypatch.delenv("CODEX_REVIEW_DATA_DIR", raising=False)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    profile = tmp_path / ".gemini"
+    suffix = Path("plugin_data") / "antigravity-codex-review"
+    return (profile / "antigravity" / suffix, profile / "antigravity-cli" / suffix)
+
+
+@pytest.mark.parametrize("cli_first", [False, True])
+def test_desktop_gemini_uses_live_panel_settings_across_restarts(tmp_path, host_dirs, cli_first):
+    desktop, cli = host_dirs
+    save_settings(cli, default_model="cli-only", reasoning_effort="low")
+    servers = {}
+    for data_dir in ((cli, desktop) if cli_first else (desktop, cli)):
+        servers[data_dir] = create_server(data_dir=data_dir, write_pointer=True)
+    panel = servers[desktop]
+
+    def panel_settings(model, effort):
+        result = asyncio.run(panel.call_tool("review_update_settings", {
+            "default_model": model, "reasoning_effort": effort,
+        }))
+        assert result.structured_content["default_model"] == model
+
+    panel_settings("gpt-6.3-astra", "medium")
+    pointer = runtime_pointer_path()
+    desktop_runtime = json.loads(pointer.read_text(encoding="utf-8"))
+    assert Path(desktop_runtime["data_dir"]) == desktop
+    cli_runtime = json.loads(pointer.with_name("runtime-cli.json").read_text(encoding="utf-8"))
+    assert Path(cli_runtime["data_dir"]) == cli
+
+    sid = "99999999-aaaa-bbbb-cccc-dddddddddddd"
+    fake = _create_fake_codex_cmd(tmp_path, sid)
+
+    def review(*flags):
+        code, result = run_delegation(parse_args([
+            "--cwd", str(tmp_path), "--mode", "read-only", "--prompt", "Check",
+            "--codex-bin", str(fake), "--no-desktop-project-sync", *flags,
+        ]))
+        assert code == 0 and result["status"] == "completed", result
+        return result["model"], result["reasoning_effort"]
+
+    # The original skill passed data_dir explicitly. Direct script launches resolve it internally.
+    assert review("--data-dir", desktop_runtime["data_dir"]) == ("gpt-6.3-astra", "medium")
+    panel_settings("custom-review", "xhigh")
+    create_server(data_dir=cli, write_pointer=True)
+    assert review("--session-id", sid) == ("custom-review", "xhigh")
+    assert review("--session-id", sid, "--model", "manual", "--reasoning-effort", "high") == ("manual", "high")
+    assert len(DelegationStore(desktop).get_by_session_id(sid).rounds) == 3
+    assert not DelegationStore(cli).load_all()
+    _, cli_settings = run_delegation(parse_args(["--get-settings", "--data-dir", cli_runtime["data_dir"]]))
+    assert cli_settings["default_model"] == "cli-only"
+
+
+def test_recover_panel_before_desktop_startup_and_keep_cli_only_working(host_dirs):
+    desktop, cli = host_dirs
+    pointer = runtime_pointer_path()
+    assert resolve_data_dir() == pointer.parent / "data"
+    save_settings(desktop, default_model="panel-model")
+    assert resolve_data_dir() == desktop
+    pointer.parent.mkdir(parents=True)
+    pointer.write_text("{", encoding="utf-8")
+    assert resolve_data_dir() == desktop
+    create_server(data_dir=cli, write_pointer=True)
+    assert resolve_data_dir() == desktop
+    (desktop / "settings.json").unlink()
+    assert resolve_data_dir() == cli
+
+
+def test_legacy_cli_pointer_recovers_desktop_without_redirecting_overrides(host_dirs, monkeypatch, tmp_path):
+    desktop, cli = host_dirs
+    cli.mkdir(parents=True)
+    pointer = runtime_pointer_path()
+    pointer.parent.mkdir(parents=True)
+    pointer.write_text(json.dumps({"data_dir": str(cli)}), encoding="utf-8")
+    assert resolve_data_dir() == cli
+    save_settings(desktop, default_model="panel-model", reasoning_effort="high")
+    assert resolve_data_dir() == desktop
+    code, plan = run_delegation(parse_args(["--plan-route", "--mode", "read-only"]))
+    assert code == 0 and (plan["model"], plan["reasoning_effort"]) == ("panel-model", "high")
+    monkeypatch.setenv("CODEX_REVIEW_DATA_DIR", str(tmp_path / "custom"))
+    assert resolve_data_dir() == tmp_path / "custom"
+    assert resolve_data_dir(cli) == cli
 
 
 @pytest.mark.parametrize(
@@ -458,6 +547,7 @@ def test_delegate_cli_classifies_thread_writer_conflict(tmp_path: Path, source: 
 
     code, summary = run_delegation(parse_args([
         "--session-id", session_id, "--run-id", "run-conflict", "--cwd", str(tmp_path), "--mode", "read-only",
+        "--writer-wait", "0",
         "--data-dir", str(data_dir), "--codex-bin", str(fake_codex), "--prompt", "Continue",
         "--no-desktop-project-sync",
     ]))
@@ -471,7 +561,135 @@ def test_delegate_cli_classifies_thread_writer_conflict(tmp_path: Path, source: 
         assert rnd.error_summary == "thread/resume: Thread not found"
     else:
         assert rnd.error_code == summary["error_code"] == "thread_writer_busy"
-        assert "close/unload the thread in Codex Desktop, then retry" in rnd.error_summary
+        assert "原 session_id" in rnd.error_summary and "Codex Desktop" not in rnd.error_summary
+        assert summary["writer_retries"] == 0
+
+
+@pytest.fixture
+def resume_case(tmp_path, monkeypatch):
+    home = tmp_path / "codex"
+    monkeypatch.setenv("CODEX_HOME", str(home))
+    monkeypatch.delenv("CODEX_REVIEW_SESSIONS_DIR", raising=False)
+    sessions = home / "sessions" / "2026" / "11" / "26"
+    sessions.mkdir(parents=True)
+    rollout = sessions / FIXTURE_PATH.name
+    shutil.copyfile(FIXTURE_PATH, rollout)
+    sid = json.loads(rollout.read_text(encoding="utf-8").splitlines()[0])["payload"]["id"]
+    data = tmp_path / "data"
+    save_settings(data, default_model="panel-model", reasoning_effort="medium", desktop_sync_enabled=False)
+    fake = _create_fake_codex_cmd(tmp_path, sid)
+    (tmp_path / "fake_codex.py").write_text('''
+import json, os, sys
+from pathlib import Path
+prompt = sys.stdin.read()
+calls = Path("attempts.jsonl")
+first = not calls.exists()
+with calls.open("a", encoding="utf-8") as f:
+    print(json.dumps([sys.argv[1:], prompt]), file=f)
+action = os.getenv("STUB_ACTION", "")
+if first or action == "busy":
+    msg = "thread/resume: thread " + sys.argv[-2] + " already has an active writer"
+    if action == "event":
+        print(json.dumps({"type":"error","message":msg}))
+    elif action == "output":
+        Path(sys.argv[sys.argv.index("-o")+1]).write_text("actual result")
+    elif action == "unknown":
+        print("unrecognized output")
+    elif action == "unrelated":
+        print(json.dumps({"type":"error","message":"Thread not found"}))
+    elif action and action != "busy":
+        print(json.dumps({"type":action}))
+    print(msg, file=sys.stderr)
+    sys.exit(1)
+print(json.dumps({"type":"thread.started","thread_id":sys.argv[-2]}))
+print(json.dumps({"type":"turn.started","turn_id":"turn-resume"}))
+print(json.dumps({"type":"turn.completed"}))
+''', encoding="utf-8")
+    args = [
+        "--session-id", sid, "--cwd", str(tmp_path), "--mode", "read-only",
+        "--data-dir", str(data), "--codex-bin", str(fake), "--prompt", "Continue review",
+    ]
+
+    def calls():
+        return [json.loads(line) for line in (tmp_path / "attempts.jsonl").read_text(encoding="utf-8").splitlines()]
+
+    return sid, rollout, DelegationStore(data), args, calls
+
+
+@pytest.mark.parametrize("from_panel", [False, True])
+def test_resume_while_viewing_uses_one_round_and_same_prompt(resume_case, from_panel, monkeypatch):
+    sid, rollout, store, args, calls = resume_case
+    panel = create_server(data_dir=store.data_dir)
+    if from_panel:
+        store.start_round(run_id="run-panel", session_id=sid, workspace_dir=str(rollout.parent),
+                          prompt="Continue review", isolation_mode="read-only", source_model="Codex Review")
+        args += ["--run-id", "run-panel"]
+        monkeypatch.setenv("STUB_ACTION", "event")
+        monkeypatch.setenv("CODEX_REVIEW_SNAPSHOT", SessionStore().resume_snapshot(sid))
+    before = asyncio.run(panel.call_tool("review_get_session_detail", {"session_id": sid})).structured_content
+    wait = delegate_cli._wait_for_writer
+
+    def observe(store, sid, run_id, until):
+        delta = asyncio.run(panel.call_tool("review_poll_session_delta", {
+            "session_id": sid, "after_cursor": before["detail"]["cursor"], "after_meta_ts": before["meta_ts"],
+        })).structured_content["delta"]
+        assert delta["changed"] and delta["summary"]["activity"] == "writer_wait"
+        assert delta["summary"]["active_run_id"] == run_id
+        assert delta["updated_turns"][-1]["prompt"] == "Continue review"
+        assert store.get_by_session_id(sid).rounds[-1].child_pid is None
+        if not from_panel:
+            code, duplicate = run_delegation(parse_args(args))
+            assert code and duplicate["error_code"] == "session_busy" and duplicate["session_id"] == sid
+        return wait(store, sid, run_id, until)
+
+    monkeypatch.setattr(delegate_cli, "_wait_for_writer", observe)
+    code, result = run_delegation(parse_args(args))
+    assert code == 0 and result["session_id"] == sid and result["writer_retries"] == 1
+    first, second = calls()
+    assert first == second and first[1] == "Continue review"
+    assert first[0][:2] == ["exec", "resume"] and first[0][-2] == sid
+    assert first[0][first[0].index("-m")+1] == "panel-model"
+    [rnd] = store.get_by_session_id(sid).rounds
+    assert rnd.status == "completed" and not rnd.waiting_for_writer and rnd.turn_id == "turn-resume"
+    assert rnd.run_id == result["run_id"] and not rnd.error_summary
+
+
+@pytest.mark.parametrize("action", ["thread.started", "turn.started", "turn.failed", "turn.completed",
+                                    "item.completed", "output", "unknown", "unrelated"])
+def test_ambiguous_or_started_dispatch_never_replayed(resume_case, monkeypatch, action):
+    sid, _, store, args, calls = resume_case
+    monkeypatch.setenv("STUB_ACTION", action)
+    code, result = run_delegation(parse_args(args))
+    assert code != 0 and result["writer_retries"] == 0 and len(calls()) == 1
+    assert not result.get("error_code") and store.get_by_session_id(sid).rounds[0].status == "failed"
+
+
+@pytest.mark.parametrize("action", ["deadline", "changed", "cancel", "interrupt"])
+def test_busy_resume_stops_without_forking(resume_case, monkeypatch, action):
+    sid, rollout, store, args, calls = resume_case
+    monkeypatch.setenv("STUB_ACTION", "busy")
+    wait = delegate_cli._wait_for_writer
+
+    def interrupt(store, sid, run_id, until):
+        if action == "changed":
+            with rollout.open("a", encoding="utf-8") as out:
+                out.write("{}\n")
+            return True
+        if action == "cancel":
+            store.update_round(run_id, status="cancelled", ended=True)
+        if action == "interrupt":
+            raise KeyboardInterrupt
+        return wait(store, sid, run_id, until)
+
+    monkeypatch.setattr(delegate_cli, "_wait_for_writer", interrupt)
+    code, result = run_delegation(parse_args([*args, "--writer-wait", "0.45" if action == "deadline" else "60"]))
+    assert code == 1 and result["session_id"] == sid and len(calls()) == 1
+    [rnd] = store.get_by_session_id(sid).rounds
+    assert rnd.prompt == "Continue review" and not rnd.waiting_for_writer
+    if action in ("cancel", "interrupt"):
+        assert rnd.status == result["status"] == "cancelled"
+    else:
+        assert rnd.error_code == result["error_code"] == ("thread_changed" if action == "changed" else "thread_writer_busy")
 
 
 @pytest.mark.parametrize("saved_effort,explicit_effort,expected_effort", [

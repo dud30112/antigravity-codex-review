@@ -194,6 +194,8 @@ def cancel_delegation(
         return CancelResult(False, session_id=sid, run_id=rid, message="Session changed. Refresh first.")
     updated = store.update_round(rid, status="cancelling", error_summary=reason)
     target = next((r for r in updated.rounds if r.run_id == rid), None) if updated else None
+    if target and target.desktop and target.status in BUSY_STATES:
+        return CancelResult(False, False, sid, rid, message="复审已交给 Codex 桌面端，请在原会话移除排队消息或停止任务。")
     if not target or target.status != "cancelling":
         return CancelResult(False, True, sid, rid, message="Delegation already finished.")
 

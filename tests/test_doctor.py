@@ -45,7 +45,7 @@ def test_doctor_healthy_installation(tmp_path: Path, monkeypatch: pytest.MonkeyP
         return {"codex": {"available": True, "source": "app_server", "primary": {"remaining_percent": 10.0}}}
 
     monkeypatch.setenv("CODEX_REVIEW_PLUGIN_DIR", str(install))
-    monkeypatch.setattr(doctor, "runtime_pointer_path", lambda: pointer)
+    monkeypatch.setattr(doctor, "runtime_pointer_path", lambda data_dir: pointer)
     monkeypatch.setattr(doctor, "locate_codex_binary", lambda explicit: Path(explicit))
     monkeypatch.setattr(doctor, "probe_codex_version", lambda path: "codex-cli test" if path == binary else None)
     monkeypatch.setattr(doctor, "query_codex_quota", quota)
@@ -62,6 +62,15 @@ def test_doctor_healthy_installation(tmp_path: Path, monkeypatch: pytest.MonkeyP
     assert all(check["status"] == "ok" for check in checks.values())
     assert checks["codex_sessions"]["summary"].startswith("1 local")
 
+    stale = json.loads(pointer.read_text(encoding="utf-8"))
+    stale["data_dir"] = str(tmp_path / "antigravity-cli" / "plugin_data" / "antigravity-codex-review")
+    Path(stale["data_dir"]).mkdir(parents=True)
+    pointer.write_text(json.dumps(stale), encoding="utf-8")
+    report = doctor.run_doctor(data_dir=data_dir, codex_home=codex_home, codex_bin=str(binary), check_quota=False)
+    mismatch = next(check for check in report["checks"] if check["id"] == "runtime_pointer")
+    assert mismatch["status"] == "warning"
+    assert stale["data_dir"] in mismatch["detail"] and str(data_dir) in mismatch["detail"]
+
 
 @pytest.mark.parametrize("quota_source", ["rollout_cache", None])
 def test_doctor_reports_failures_and_optional_checks(
@@ -69,7 +78,7 @@ def test_doctor_reports_failures_and_optional_checks(
 ) -> None:
     pointer = tmp_path / "runtime.json"
     pointer.write_bytes(b"\xff")
-    monkeypatch.setattr(doctor, "runtime_pointer_path", lambda: pointer)
+    monkeypatch.setattr(doctor, "runtime_pointer_path", lambda data_dir: pointer)
 
     def missing_cli(_: object) -> Path:
         raise CodexBinaryNotFoundError("Missing CLI")
@@ -134,7 +143,7 @@ def test_doctor_accepts_dev_linked_app_html_from_mcp_config(
 
     monkeypatch.setattr(doctor, "locate_codex_binary", lambda explicit: Path(tmp_path / "codex"))
     monkeypatch.setattr(doctor, "probe_codex_version", lambda path: "codex-cli test")
-    monkeypatch.setattr(doctor, "runtime_pointer_path", lambda: tmp_path / "missing-runtime.json")
+    monkeypatch.setattr(doctor, "runtime_pointer_path", lambda data_dir: tmp_path / "missing-runtime.json")
 
     report = doctor.run_doctor(data_dir=data_dir, codex_home=codex_home, plugin_dir=install, check_quota=False)
     checks = {check["id"]: check for check in report["checks"]}
@@ -156,7 +165,7 @@ def test_doctor_warns_about_higher_priority_newer_model_unless_inheriting(
 
     monkeypatch.setattr(doctor, "locate_codex_binary", lambda explicit: Path(tmp_path / "codex"))
     monkeypatch.setattr(doctor, "probe_codex_version", lambda path: "codex-cli test")
-    monkeypatch.setattr(doctor, "runtime_pointer_path", lambda: tmp_path / "missing.json")
+    monkeypatch.setattr(doctor, "runtime_pointer_path", lambda data_dir: tmp_path / "missing.json")
 
     report = doctor.run_doctor(data_dir=data_dir, codex_home=codex_home, plugin_dir=tmp_path, check_quota=False)
     checks = {check["id"]: check for check in report["checks"]}

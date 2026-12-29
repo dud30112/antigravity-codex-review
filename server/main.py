@@ -110,7 +110,7 @@ def _write_runtime_pointer(data_dir: Path | None) -> None:
     try:
         data_dir.mkdir(parents=True, exist_ok=True)
         _atomic_write_json(
-            runtime_pointer_path(),
+            runtime_pointer_path(data_dir),
             {
                 "data_dir": str(data_dir.resolve()),
                 # POSIX venv executables can be symlinks to the base interpreter.
@@ -688,7 +688,10 @@ def create_server(
         if not rec:
             return {"started": False}
         rnd = next(r for r in rec.rounds if r.run_id == rid)
-        return {"started": True, "session_id": rec.session_id, "run_id": rid, "status": rnd.status}
+        # started acknowledges this request ID, even when preflight stopped
+        # before enqueueing. Reusing the receipt must not launch a second run.
+        return {"started": True, "session_id": rec.session_id, "run_id": rid,
+                "status": rnd.result_status, **rnd.confirmation_fields()}
 
     @mcp.tool(name="review_request_status", title="Check delegation receipt", meta=APP_ONLY_META, structured_output=False)
     def review_request_status(request_id: str) -> types.CallToolResult:

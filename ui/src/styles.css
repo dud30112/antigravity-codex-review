@@ -263,6 +263,24 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
 .dot-running { background: var(--accent); box-shadow: 0 0 0 3px var(--accent-bg); animation: pulse 1.4s infinite; }
 .dot-completed { background: var(--ok); }
 .dot-aborted { background: var(--err); }
+.dot-awaiting_confirmation { background: var(--warn); }
+.confirmation-label, .profile-notice strong { color: var(--warn); font-weight: 600; }
+.profile-notice {
+  border-inline-start: 3px solid var(--warn);
+  padding-inline-start: 9px;
+  font-size: 12px;
+  color: var(--fg-0);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.profile-notice summary { cursor: pointer; }
+.profile-notice table { width: 100%; max-width: 540px; margin-top: 5px; border-collapse: collapse; }
+.profile-notice th, .profile-notice td { text-align: start; padding: 2px 5px; border-bottom: 1px solid var(--bd-0); }
+.profile-notice th { font-weight: 500; }
+.profile-notice thead, .profile-notice p { color: var(--fg-1); }
+.profile-notice td { font-family: var(--font-mono); }
+.profile-notice .different { color: var(--warn); background: rgba(245, 185, 66, 0.08); font-weight: 600; }
+.profile-notice p { margin: 5px 0 0; }
 @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.4; } }
 
 .mode-tag { font-size: 10.5px; padding: 1px 6px; border-radius: 5px; font-weight: 500; border: 1px solid var(--bd-0); }

@@ -6,11 +6,14 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-SessionStatus = Literal["running", "completed", "aborted", "idle"]
-TurnStatus = Literal["running", "completed", "aborted", "idle"]
+SessionStatus = Literal["running", "completed", "aborted", "idle", "awaiting_confirmation"]
+TurnStatus = SessionStatus
 IsolationMode = Literal["read-only", "worktree", "workspace-write"]
-DelegationStatus = Literal["running", "completed", "failed", "cancelled", "cancelling", "stop_failed"]
-BUSY_STATES = frozenset({"running", "cancelling", "stop_failed"})
+DelegationStatus = Literal[
+    "running", "completed", "failed", "cancelled", "cancelling", "stop_failed",
+    "desktop_pending", "awaiting_confirmation",
+]
+BUSY_STATES = frozenset({"running", "cancelling", "stop_failed", "desktop_pending"})
 
 
 class CommandRecord(BaseModel):
@@ -47,6 +50,14 @@ class TokenUsageSummary(BaseModel):
     total_tokens: int = 0
 
 
+class DesktopReceipt(BaseModel):
+    client_id: str
+    offset: int
+    submission_id: str | None = None
+    requested_model: str
+    requested_effort: str
+
+
 class DelegationRoundRecord(BaseModel):
     round_index: int
     run_id: str
@@ -60,6 +71,11 @@ class DelegationRoundRecord(BaseModel):
     model: str | None = None
     reasoning_effort: str | None = None
     status: DelegationStatus = "running"
+    waiting_for_writer: bool = False
+    desktop: DesktopReceipt | None = None
+    desktop_model: str | None = None
+    desktop_reasoning_effort: str | None = None
+    desktop_warning: str | None = None
     pid: int | None = None
     child_pid: int | None = None
     pid_identity: str | None = None
@@ -78,6 +94,29 @@ class DelegationRoundRecord(BaseModel):
     final_message: str = ""
     error_summary: str | None = None
     error_code: str | None = None
+
+    @property
+    def result_status(self) -> DelegationStatus:
+        # Older preflight refusals were stored as failures. Interpret them
+        # consistently in receipts and the panel without rewriting history.
+        if self.status == "failed" and self.error_code == "desktop_profile_mismatch" and not self.desktop:
+            return "awaiting_confirmation"
+        return self.status
+
+    def confirmation_fields(self) -> dict[str, object]:
+        if self.result_status != "awaiting_confirmation":
+            return {}
+        return {
+            "status_label": "等待确认",
+            "requires_confirmation": True,
+            "queued": False,
+            "message": self.error_summary,
+            "error_code": self.error_code,
+            "requested_model": self.model,
+            "requested_reasoning_effort": self.reasoning_effort,
+            "desktop_model": self.desktop_model,
+            "desktop_reasoning_effort": self.desktop_reasoning_effort,
+        }
 
 
 class DelegationSessionRecord(BaseModel):
@@ -121,6 +160,9 @@ class TurnDetail(BaseModel):
     command_count: int = 0
     changed_file_count: int = 0
     error_reason: str | None = None
+    desktop_model: str | None = None
+    desktop_reasoning_effort: str | None = None
+    desktop_warning: str | None = None
     error_code: str | None = None
     full_output_path: str | None = None
     token_usage: TokenUsageSummary | None = None

@@ -10,12 +10,12 @@ from typing import Any
 
 from server.codex_desktop import query_codex_quota, read_codex_model_catalog
 from server.codex_locator import locate_codex_binary, probe_codex_version
-from server.delegation_store import runtime_pointer_path
+from server.delegation_store import resolve_data_dir, runtime_pointer_path
 from server.routing_policy import MODEL_INHERIT, load_settings
 from server.session_store import default_codex_home
 
 
-def _runtime_pointer_check(path: Path) -> tuple[str, str, str]:
+def _runtime_pointer_check(path: Path, data_dir: Path) -> tuple[str, str, str]:
     try:
         pointer = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -38,6 +38,11 @@ def _runtime_pointer_check(path: Path) -> tuple[str, str, str]:
             if not exists:
                 invalid.append(key)
         if not invalid:
+            if Path(pointer["data_dir"]).expanduser().resolve() != data_dir:
+                return (
+                    "warning", "Runtime pointer and panel use different data directories.",
+                    f"{path} points to {pointer['data_dir']}. Expected {data_dir}.",
+                )
             return "ok", "Runtime pointer targets exist.", str(path)
         return "error", "Runtime pointer has missing or invalid targets.", f"{path}: {', '.join(invalid)}"
     return "error", "Runtime pointer must contain a JSON object.", str(path)
@@ -61,7 +66,8 @@ def run_doctor(
     catalog_efforts = [
         eff for model in models for eff in (model.get("efforts") or ()) if isinstance(eff, str)
     ]
-    settings = load_settings(data_dir, extra_efforts=catalog_efforts)
+    resolved_data_dir = resolve_data_dir(data_dir)
+    settings = load_settings(resolved_data_dir, extra_efforts=catalog_efforts)
     checks: list[dict[str, str]] = []
 
     def add(check_id: str, status: str, summary: str, detail: str) -> None:
@@ -157,7 +163,7 @@ def run_doctor(
     else:
         add("plugin_install", "ok", "Plugin manifest, MCP configuration, and UI bundle are present.", str(install))
 
-    add("runtime_pointer", *_runtime_pointer_check(runtime_pointer_path()))
+    add("runtime_pointer", *_runtime_pointer_check(runtime_pointer_path(resolved_data_dir), resolved_data_dir))
 
     return {
         "ok": all(check["status"] != "error" for check in checks),

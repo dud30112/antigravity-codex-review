@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from server.delegate_cli import parse_args, run_delegation
+from server.delegate_cli import build_codex_command, parse_args, run_delegation
 from server.delegation_store import DelegationStore, is_process_alive
 from server.process_control import cancel_delegation
 
@@ -126,6 +126,54 @@ def _make_stub_codex(tmp_path: Path, name: str, py_body: str) -> Path:
     wrapper.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{stub_py}" "$@"\n', encoding="utf-8")
     wrapper.chmod(0o755)
     return wrapper
+
+
+@pytest.mark.parametrize("resume", [False, True])
+@pytest.mark.parametrize("platform", ["win32", "linux"])
+def test_review_analytics_override_is_windows_only(tmp_path: Path, monkeypatch, resume, platform) -> None:
+    sid = "dddddddd-1111-2222-3333-444444444444" if resume else None
+    monkeypatch.setattr(sys, "platform", platform)
+    cmd = build_codex_command(
+        codex_bin=tmp_path / "codex", exec_cwd=tmp_path, isolation_mode="read-only",
+        session_id=sid, model="gpt-6.3-astra", reasoning_effort="medium",
+        last_message_file=tmp_path / "answer", skip_git_check=True, web_search=True,
+    )
+    overrides = [cmd[i+1] for i, arg in enumerate(cmd) if arg == "-c"]
+    assert overrides.count("analytics.enabled=false") == (1 if platform == "win32" else 0)
+    assert 'model_reasoning_effort="medium"' in overrides
+    assert cmd[-1] == "-"
+    if resume:
+        assert cmd[-2] == sid and 'sandbox_mode="read-only"' in overrides
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows process pipe inheritance")
+@pytest.mark.parametrize("exit_code", [0, 7])
+def test_exited_cli_does_not_wait_for_inherited_stdout(tmp_path: Path, exit_code: int) -> None:
+    """A helper retaining stdout must not turn a real exit into a timeout or success."""
+    sid = "cccccccc-1111-2222-3333-444444444444"
+    fake_codex = _make_stub_codex(tmp_path, "inherited_stdout", f"""
+import json, subprocess, sys
+sys.stdin.read()
+subprocess.Popen([sys.executable, "-c", "import time; time.sleep(4)"],
+                 stdin=subprocess.DEVNULL, stdout=sys.stdout, stderr=subprocess.DEVNULL)
+print(json.dumps({{"type": "thread.started", "thread_id": "{sid}"}}), flush=True)
+print(json.dumps({{"type": "turn.completed"}}), flush=True)
+msg = {{"type":"item.completed","item":{{"type":"agent_message","text":"完成" * 9000}}}}
+sys.stdout.buffer.write(json.dumps(msg, ensure_ascii=False).encode("utf-8"))
+sys.stdout.buffer.flush()
+sys.exit({exit_code})
+""")
+    args = parse_args([
+        "--cwd", str(tmp_path), "--mode", "read-only", "--prompt", "review",
+        "--data-dir", str(tmp_path / "data"), "--codex-bin", str(fake_codex),
+        "--no-desktop-project-sync", "--post-turn-grace", "1", "--timeout", "10",
+    ])
+    code, summary = run_delegation(args)
+    assert summary["duration_ms"] < 2500
+    assert summary["warning"] is None
+    assert (code == 0) == (exit_code == 0)
+    assert summary["status"] == ("completed" if exit_code == 0 else "failed")
+    assert Path(summary["full_output_path"]).read_text(encoding="utf-8").strip() == "完成" * 9000
 
 
 def test_delegate_cli_heavy_stderr_does_not_deadlock(tmp_path: Path) -> None:
