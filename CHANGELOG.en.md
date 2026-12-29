@@ -2,7 +2,7 @@
 
 [简体中文](./CHANGELOG.md) · [English README](./README.en.md)
 
-## Unreleased
+## [0.3.7](https://github.com/dud30112/antigravity-codex-review/releases/tag/v0.3.7) · 2026-12-29
 
 ### Dispatch and follow-up reviews
 

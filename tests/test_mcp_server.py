@@ -43,7 +43,7 @@ def test_mcp_app_metadata_and_zero_token_visibility(tmp_path: Path, monkeypatch)
         html_path=fake_html,
         data_dir=tmp_path / "plugin-data",
     )
-    assert server.version == "0.3.6"
+    assert server.version == "0.3.7"
 
     async def _verify() -> None:
         tools = await server.list_tools()

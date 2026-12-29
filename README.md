@@ -1,6 +1,6 @@
 # Codex Review
 
-简体中文 · [English](./README.en.md) · [安装](#安装) · [使用与维护](./README.zh-CN.md) · [更新日志](./CHANGELOG.md)
+简体中文 · [English](./README.en.md) · [下载最新版](https://github.com/dud30112/antigravity-codex-review/releases/latest) · [安装](#安装) · [使用与维护](./README.zh-CN.md) · [更新日志](./CHANGELOG.md)
 
 **在 Antigravity 里让 Gemini 派单给 Codex，改完代码后回到同一个会话复审。**
 
@@ -32,7 +32,9 @@ Codex Review 把本机 Codex 接入 Antigravity 的侧栏和全屏面板。你�
 
 ## 安装
 
-安装前需要准备 Antigravity、Git 和 Python（3.11 或更高版本），并确认本机 Codex CLI 已登录、能正常使用。仓库包含构建好的面板，直接安装无需 Node.js。
+安装前需要准备 Antigravity、Git 和 Python（3.11 或更高版本），并确认本机 Codex CLI 已登录、能正常使用。安装包包含构建好的面板，无需 Node.js。
+
+可以从 [GitHub Releases](https://github.com/dud30112/antigravity-codex-review/releases/latest) 下载安装包，解压后在包含 `scripts` 的目录中执行对应平台代码块的最后一行。使用 Git 安装时执行整个代码块。
 
 ### Windows (PowerShell)
 
@@ -50,7 +52,7 @@ cd antigravity-codex-review
 bash scripts/install.sh
 ```
 
-安装完成后，在 Antigravity 中刷新 MCP 服务或重启应用，告诉 Gemini「打开 Codex Review」。如果面板找不到 Codex，点击右上角的「诊断」检查环境。更新时在仓库目录运行 `git pull --ff-only`，再执行对应平台的安装脚本。
+安装完成后，在 Antigravity 中刷新 MCP 服务或重启应用，告诉 Gemini「打开 Codex Review」。如果面板找不到 Codex，点击右上角的「诊断」检查环境。更新时解压新版安装包，或在 Git 仓库目录运行 `git pull --ff-only`，再执行对应平台的安装脚本。
 
 ## 怎样在原会话继续复审
 

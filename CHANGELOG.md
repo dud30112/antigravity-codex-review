@@ -2,7 +2,7 @@
 
 [中文首页](./README.md) · [使用与维护](./README.zh-CN.md) · [English](./CHANGELOG.en.md)
 
-## 未发布
+## [0.3.7](https://github.com/dud30112/antigravity-codex-review/releases/tag/v0.3.7) · 2026-12-29
 
 ### Gemini 派单与原会话复审
 

@@ -208,7 +208,7 @@ export function SettingsModal({ locale, settings, onRefresh, onSave, onPruneWork
             </button>
           </div>
           {heading(5)}
-          <div class="small muted">Codex Review · 0.3.6</div>
+          <div class="small muted">Codex Review · 0.3.7</div>
           <div class="small muted">{zh?'在主面板右上角打开环境诊断，检查 Codex CLI、账户和工作目录。':'Use diagnostics in the main toolbar to check the CLI, account and workspace.'}</div>
         </div>
         <div class="modal-foot">

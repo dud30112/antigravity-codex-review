@@ -1,6 +1,6 @@
 # Codex Review
 
-[简体中文](./README.md) · English · [Installation](#installation) · [Changelog](./CHANGELOG.en.md)
+[简体中文](./README.md) · English · [Latest release](https://github.com/dud30112/antigravity-codex-review/releases/latest) · [Installation](#installation) · [Changelog](./CHANGELOG.en.md)
 
 **Ask Gemini to send a review to Codex from Antigravity, then verify the fix in the same Codex conversation.**
 
@@ -34,6 +34,8 @@ Codex spots a rounding bug that makes a \$99.50 order eligible. Send the finding
 
 Install Antigravity, Git and Python 3.11 or later. Make sure your local Codex CLI is signed in and working. The repository includes the compiled panel, so a standard installation does not require Node.js.
 
+Download and extract the [release ZIP](https://github.com/dud30112/antigravity-codex-review/releases/latest), then run the last command for your platform from the directory containing `scripts`. For a Git installation, run the entire block.
+
 ### Windows (PowerShell)
 
 ```powershell
@@ -50,7 +52,7 @@ cd antigravity-codex-review
 bash scripts/install.sh
 ```
 
-Refresh MCP servers in Antigravity or restart the app, then ask Gemini to open Codex Review. Use the diagnostics button in the toolbar if the panel cannot find Codex. To update, run `git pull --ff-only` from the repository and rerun the installer.
+Refresh MCP servers in Antigravity or restart the app, then ask Gemini to open Codex Review. Use the diagnostics button in the toolbar if the panel cannot find Codex. To update, extract a new release ZIP or run `git pull --ff-only` in your Git checkout, then rerun the installer.
 
 ## Follow up in the same session
 

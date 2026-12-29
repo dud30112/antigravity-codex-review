@@ -210,7 +210,7 @@ def create_server(
     )
     mcp = MCPServer(
         name="Codex Review",
-        version="0.3.6",
+        version="0.3.7",
     )
     quota_cache: dict[str, Any] = {"ts": 0.0, "data": None}
     quota_refresh_lock = threading.Lock()
